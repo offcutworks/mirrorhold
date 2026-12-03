@@ -28,8 +28,9 @@ opens from the keyboard too, under a row of the selection (``keyboard_menu``).
 Running several jobs asks once first (``run_several``): which start, and of a job run
 for some destinations which, which run already and are left alone, what is switched off
 and left out, which first backups
-into folders that hold nothing yet the answer confirms, and which need the user's review
-— their run holds what waits for a confirmation, as *Run now* on one job does. They
+into folders that hold nothing yet the answer confirms, which need the user's review
+— their run holds what waits for a confirmation, as *Run now* on one job does — and which
+have a folder another job left, untouched until a review takes it over. They
 start together and are admitted like any run: those that conflict wait their turn, and
 so do those using one drive unless the preferences let them share its speed, as the
 question says.
@@ -277,6 +278,11 @@ def _first_backups(jobs: Sequence[JobRow]) -> str:
     return shown + (f" and {more} more" if more > 0 else "")
 
 
+def _take_over_name(job: JobRow) -> str:
+    """'Photos (E:\\Backups\\Photos)': a job and its destinations' folders another job left."""
+    return f"{job.name} ({', '.join(d.folder for d in job.take_overs)})"
+
+
 def _on_one_drive(turns: DriveTurns, what: str) -> str:
     """What the question for several says of ``what`` ("jobs", "verifications") sharing a
     drive, under the preference for activities on one drive."""
@@ -319,6 +325,7 @@ def run_several(jobs: Sequence[JobRow], group: Optional[str] = None, *,
     running = [job for job in jobs if job.running]
     firsts = [job for job in start if job.first_backups]
     review = [job for job in start if job.needs_other_review]
+    taking = [job for job in start if job.take_overs]
     title = f'Run {_jobs(len(start))} of "{group}"?' if group else f"Run {_jobs(len(start))}?"
     lines = [f"Starts: {_names_of([_run_name(job, chosen) for job in start])}."]
     if running:
@@ -331,6 +338,9 @@ def run_several(jobs: Sequence[JobRow], group: Optional[str] = None, *,
     if review:
         lines.append(f"{_names(review)} {agreeing(len(review), 'needs', 'need')} your review: "
                      f"{agreeing(len(review), 'its run holds', 'their runs hold')} what waits for your confirmation.")
+    if taking:
+        lines.append(f"Another job's folder, left untouched until you take it over (Review and confirm...): "
+                     f"{_names_of([_take_over_name(job) for job in taking])}.")
     if len(start) > 1:
         lines.append(_on_one_drive(turns, "jobs"))
     return RunSeveral(title, "\n".join(lines), f"Run {_jobs(len(start))}", tuple(job.job_id for job in start),

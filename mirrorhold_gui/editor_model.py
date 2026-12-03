@@ -19,8 +19,9 @@ snapshotted; for another it is shown, disabled, and kept as stored. Each destina
 switch is the job list's to set: the editor keeps it as stored, and a destination it adds
 is switched on.
 
-Deleting old versions is the only permanent deletion the tool performs, so a save that
-switches it on or lowers its days asks first (``cleanup_question``).
+Deleting old versions is the only permanent deletion a job's settings make the tool perform
+by itself — a first run's of what its folder held is answered in that run's preview — so a
+save that switches it on or lowers its days asks first (``cleanup_question``).
 
 Two rules come from what a job's destinations already hold: the source of a job that
 has run is not editable (a new source would turn its next run into replacing every
@@ -51,6 +52,7 @@ from mirrorhold.endpoints.cloud import SyncRoot
 from mirrorhold.endpoints.endpoint import AnyEndpoint, Endpoint, RemoteEndpoint
 from mirrorhold.endpoints.resolution import EndpointError, Presence, endpoint_from_path, resolve
 from mirrorhold.endpoints.volumes import VolumeInfo
+from mirrorhold.jobs.exclusions import relative_pattern
 from mirrorhold.jobs.model import (DEFAULT_REMINDER_DAYS, DEFAULT_SHARE, DefaultExclusions, Destination,
                                    HoldThresholds, Job, Triggers, VersionCleanup, new_job)
 from mirrorhold.jobs.schedule import (DAILY, EVERY_HOURS, LAST, MONTH_DAYS, MONTHLY, WEEKLY, Schedule, ScheduleError,
@@ -85,6 +87,8 @@ DEFAULT_WINDOW = ("08:00", "22:00")
 SOURCE_PROMPT = "Type or choose the folder or drive to back up."
 SOURCE_MISSING = "this folder does not exist"
 NEW_FOLDER_NOTE = "A folder that does not exist yet is made by the first backup."
+EXCLUSION_KEPT = "exclusion-kept-relative"
+"""The code of the note that a pattern naming a full path inside the source is kept relative."""
 ASKING_REMOTE = "Asking the engine about the remote folders..."
 
 SNAPSHOT_NOTE = ("Files are read from a moment's copy of the drive, so files that programs keep open are backed up "
@@ -237,6 +241,14 @@ class JobDraft:
     def patterns(self) -> Tuple[str, ...]:
         return tuple(line.strip() for line in self.patterns_text.splitlines() if line.strip())
 
+    def patterns_under(self, root: Optional[str]) -> Tuple[str, ...]:
+        """The patterns as the job keeps them: a full path inside the source's folder on this
+        computer, ``root``, as the path pattern it means (``exclusions.relative_pattern``);
+        every other one as typed. None: the source's folder is not known here."""
+        if root is None:
+            return self.patterns
+        return tuple(relative_pattern(p, root) or p for p in self.patterns)
+
     # --- checking --------------------------------------------------------------------
 
     def _input_checks(self) -> Tuple[List[Check], Optional[HoldThresholds]]:
@@ -339,7 +351,10 @@ class JobDraft:
             problems.append(Check(REFUSED, sentence(f"{exc}."), "input-schedule"))
             return None
 
-    def build(self) -> Tuple[Optional[Job], List[Check]]:
+    def build(self, source_root: Optional[str] = None) -> Tuple[Optional[Job], List[Check]]:
+        """The draft as a job, or the input problems that keep it from being one.
+        ``source_root``: the source's folder on this computer, when known, under which a
+        pattern naming a full path is kept relative (``patterns_under``)."""
         problems, holds = self._input_checks()
         schedule = self._schedule(problems)
         cleanup, reminder = self._maintenance(problems)
@@ -347,18 +362,19 @@ class JobDraft:
             return None, problems
         defaults = DefaultExclusions(self.sync_client_artefacts, self.transient_editor_files)
         triggers = Triggers(self.on_arrival, schedule)
+        patterns = self.patterns_under(source_root)
         try:
             if self.base is None:
                 job = new_job(self.name, self.source, [d.endpoint for d in self.destinations],
                               read_from_snapshot=self.read_from_snapshot, default_exclusions=defaults,
-                              exclusions=self.patterns, holds=holds, triggers=triggers,
+                              exclusions=patterns, holds=holds, triggers=triggers,
                               version_cleanup=cleanup, verification_reminder_days=reminder)
                 return job, []
             destinations = tuple(Destination(d.endpoint, d.marker_id, d.switched_on) if d.marker_id
                                  else Destination(d.endpoint, switched_on=d.switched_on)
                                  for d in self.destinations)
             source = replace(self.base.source, endpoint=self.source, read_from_snapshot=self.read_from_snapshot,
-                             default_exclusions=defaults, exclusions=self.patterns)
+                             default_exclusions=defaults, exclusions=patterns)
             return replace(self.base, name=self.name.strip(), source=source, destinations=destinations,
                            holds=holds, triggers=triggers, version_cleanup=cleanup,
                            verification_reminder_days=reminder), []
@@ -374,10 +390,19 @@ def check(draft: JobDraft, volumes: Sequence[VolumeInfo], sync_roots: Sequence[S
     (``_NOT_LISTED``). ``store_path``: the job file in use — with it, the checks look at
     this computer too (``ValidationContext.on_this_computer``). ``remote_setup``: what the
     engine last said of the remote destinations; ``asking``: it is being asked again, so
-    that what it has not said yet is said to wait, and the job cannot be saved yet."""
-    job, problems = draft.build()
+    that what it has not said yet is said to wait, and the job cannot be saved yet. A
+    pattern naming a full path inside the source's folder is kept relative to it, which a
+    note says."""
+    root = None
+    if draft.source is not None:
+        resolution = resolve(draft.source, volumes)
+        if resolution.presence is Presence.PRESENT:
+            root = str(resolution.location)
+    job, problems = draft.build(root)
     if job is None:
         return CheckResult(None, tuple(problems))
+    kept = [Check(NOTE, f"The exclusion {typed} is kept as {relative}, relative to the source.", EXCLUSION_KEPT)
+            for typed, relative in zip(draft.patterns, draft.patterns_under(root)) if relative != typed]
     others = tuple(j for j in other_jobs if j.job_id != job.job_id)
     context = (ValidationContext.on_this_computer(volumes, sync_roots, others, store_path, remote_setup=remote_setup)
                if store_path is not None
@@ -387,7 +412,7 @@ def check(draft: JobDraft, volumes: Sequence[VolumeInfo], sync_roots: Sequence[S
     level = {Severity.REFUSED: REFUSED, Severity.WARNING: WARNING, Severity.NOTICE: NOTE}
     checks = [Check(level[f.severity], sentence(f"{f.subject}: {window_reason(f.message)}."), f.code)
               for f in sorted(report.findings, key=lambda f: order[f.severity]) if f.code not in _NOT_LISTED
-              and not (asking and f.code == REMOTE_UNREACHABLE)]
+              and not (asking and f.code == REMOTE_UNREACHABLE)] + kept
     if asking:
         checks.append(Check(NOTE, ASKING_REMOTE, "asking-remote"))
     return CheckResult(job, tuple(checks), asking)

@@ -111,8 +111,10 @@ def _outcome_line(record: RunRecord, kind: str) -> str:
                 f"for {counted(ESCALATE_AFTER, 'run')} in a row (for example {example})")
     if kind == COMPLETED:
         identical = (f", {_count(done['files_identical'])} already identical" if done.get("files_identical") else "")
+        deleted = (f", {_count(done['deleted_permanently'])} deleted permanently" if done.get("deleted_permanently")
+                   else "")
         return (f"{where}: completed - {_files(done['files_copied'])} copied ({_size(done['bytes_copied'])})"
-                f"{identical}, {_count(done['moved_to_versions'])} into versions")
+                f"{identical}, {_count(done['moved_to_versions'])} into versions{deleted}")
     if kind == HELD and FIRST_RUN_REASON in record.reasons:
         if SHARED_RECORD_LOST in record.reasons:
             return f"{where}: its record of what to leave was lost - review it in MirrorHold"

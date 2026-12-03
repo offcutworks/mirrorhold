@@ -324,6 +324,10 @@ def _summary(record: RunRecord) -> str:
         text += (f" {files(identical)} {agreeing(identical, 'was', 'were')} already identical to "
                  f"{agreeing(identical, 'its backup copy: only its', 'their backup copy: only their')} date was "
                  f"updated.")
+    deleted = record.done.get("deleted_permanently", 0)
+    if deleted:
+        text += (f" {files(deleted)} the destination held and the source did not "
+                 f"{agreeing(deleted, 'was', 'were')} deleted permanently, as you confirmed.")
     return text
 
 
@@ -357,13 +361,18 @@ def space_words(space: Optional[Tuple[int, int]], *, remote: bool = False) -> st
 
 def record_details(record: RunRecord, destination_root: Optional[Root], destination_name: str = "") -> RecordDetails:
     p, d, left = record.planned, record.done, record.left
+    # A first run confirmed to delete deletes what its plan removes, and moves only replaced copies.
+    to_delete = max(p["to_delete_permanently"], d["deleted_permanently"])
+    deletions_left = min(max(0, to_delete - d["deleted_permanently"]), left["removals"])
     table = (
         ("Files to copy", count(p["files_to_copy"]), count(d["files_copied"] + d["files_identical"]),
          count(left["files_to_copy"])),
         ("Bytes to copy", size(p["bytes_to_copy"]), size(d["bytes_copied"] + d["bytes_identical"]),
          size(left["bytes_to_copy"])),
-        ("Into versions", count(p["deleted_files"] + p["changed_files"]), count(d["moved_to_versions"]),
-         count(left["removals"])),
+        ("Into versions", count(max(0, p["deleted_files"] + p["changed_files"] - to_delete)),
+         count(d["moved_to_versions"]), count(left["removals"] - deletions_left)),
+    ) + ((("Deleted permanently", count(to_delete), count(d["deleted_permanently"]), count(deletions_left)),)
+         if to_delete else ()) + (
         ("Renamed", count(p["renames"]), count(d["renamed"]), count(left["renames"])),
     )
     batch = record.versions_batch or ""

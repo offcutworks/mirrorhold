@@ -19,18 +19,23 @@ around the safety checks that stop that from happening. The copying itself is do
 
 - **Your sources are never changed.** MirrorHold only reads them.
 - **Nothing on a backup drive is destroyed.** Every file a run would delete or overwrite
-  on a backup drive is moved into that drive's versions folder instead. The one
-  exception is version cleanup, and only when you switch it on for a job: it deletes
-  version folders older than the number of days you choose.
+  on a backup drive is moved into that drive's versions folder instead. There are two
+  exceptions, each only by your choice: version cleanup, when you switch it on for a job,
+  deletes version folders older than the number of days you choose; and a first run into a
+  folder that already holds files deletes what the source does not hold when you choose
+  so in its preview.
 - **The right drive, or none.** A backup drive is recognised by its partition and file
   system identity, never by its drive letter or label, and by a marker its first run
   leaves on it. A reformatted drive or a clone is never written to, and a folder that
-  belongs to another job is refused.
+  belongs to another job is refused until you choose to take it over (*A folder another
+  job left*, under *Your first backup*).
 - **Large removals wait for you.** A first run waits for your confirmation: into a folder
   that holds nothing yet, one question; into a folder that already holds files, a preview,
-  where you choose whether what is already there stays where it is — the default — or
-  moves into versions. Moving is not offered where the folder holds one another program
-  synchronises, another job's source, or what Windows or MirrorHold needs, and a backup
+  where you choose whether what is already there stays where it is — the default —, moves
+  into versions, or is deleted permanently to free its space, which cannot be undone and
+  which MirrorHold asks about once more. Moving and deleting are not offered where the
+  folder holds one another program synchronises, another job's source, or what Windows or
+  MirrorHold needs, and a backup
   that would write into such a folder or move it into versions stops with nothing touched;
   exclude that folder from the job and it is left where it is while the backup goes on.
   What stays is never touched by that job, and neither is anything put beside the job's own folders and
@@ -82,7 +87,7 @@ checked, among other things — is under [Backing up to a cloud store](#backing-
 
 ![A first run into a folder that holds files](screenshots/first-run-choice.png)
 
-*A first run into a folder that already holds files: leave them where they are, or move them into versions.*
+*A first run into a folder that already holds files: leave them where they are, move them into versions, or delete them permanently.*
 
 ![The job editor's holds](screenshots/job-editor-holds.png)
 
@@ -152,10 +157,32 @@ never starts without you:
   choose *Start first backup*;
 - into one that already holds files, the first run waits until you have looked at what
   it would do with *Review and confirm...*, chosen whether what is already there stays
-  where it is (the default) or moves into versions, and confirmed it.
+  where it is (the default), moves into versions, or is deleted permanently, and confirmed
+  it.
+
+Leaving what is there, or moving it into versions, keeps it on the same drive. When the
+backup does not fit beside it, the preview says how much deleting it would free; *Delete
+them permanently* deletes those files and folders before anything is copied, and they
+cannot be recovered, by MirrorHold or from versions, so choose it only for the right
+folder. A file the source also holds is still replaced as on any run, its old copy moving
+into versions. On a cloud service that keeps what is deleted in a trash or as older
+versions, deleting may free nothing until the service removes them. Only a run you confirm
+in a preview deletes: an automatic run never does.
 
 Every later run holds the removals listed under [What it guarantees](#what-it-guarantees)
 until you review them in the same way.
+
+**A folder another job left.** A backup folder's marker names the job and the destination
+it belongs to. Remove a job, or remove a destination from a job and add the same folder
+again, and the old marker stays in the folder: the destination then reads `Another job's
+folder: review`, and nothing is touched until you review it. *Review and confirm...* on that
+destination (or `preview JOB --take-over` on the command line) opens a preview that plans
+the folder as this job's first run there, with the same answers as any first run into a
+folder that already holds files. Confirming moves the other job's marker, record and
+definition into versions and makes the folder this job's; that job's versions and records
+stay, and its versions become this job's. A folder that another job of your job file still
+has as a destination is never taken over: the preview names that job, and you remove the
+folder from it first.
 
 ## Backing up to a cloud store
 

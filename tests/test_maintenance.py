@@ -1320,7 +1320,8 @@ class RecordSchemaTest(TempDirTest):
         doc = json.loads(path.read_text(encoding="utf-8"))
         doc["schema_version"] = 2
         del doc["versions_cleaned"], doc["space"], doc["encrypted"]
-        del doc["done"]["files_identical"], doc["done"]["bytes_identical"]
+        del doc["done"]["files_identical"], doc["done"]["bytes_identical"], doc["done"]["deleted_permanently"]
+        del doc["planned"]["to_delete_permanently"]
         path.write_text(json.dumps(doc), encoding="utf-8")
         older = read_records(layout, JOB)[0]
         self.assertEqual((older.versions_cleaned, older.space, older.low_on_space), (None, None, False))

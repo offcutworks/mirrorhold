@@ -73,3 +73,21 @@ fix's own regression test, which stands only once the maintainer has accepted it
   two whole runs on 2026-10-31. Its cause is not known; the fix is a change of its own.
 - **disposition:** none
 - **since:** 2026-10-29
+
+### `test_repair.RepairTest.test_a_stop_before_its_turn_records_nothing`
+
+- **tests:** this one test.
+- **commit:** no change caused it. Seen red once, 2026-11-30, in a whole run of the suite on
+  the development machine (its module taking 151 s), during a change to the run's handling of
+  a folder another job's marker names that the repair does not reach: it imports only
+  `protected_folders` and `reserved_on` from the run, which that change left as they were.
+- **delta:** flaky-quarantine. The test starts a repair that waits for its turn behind a live
+  activity and polls for the repair's live status, then reads that status's `waiting_for` as an
+  object; a live status carries `waiting_for` as null until the repair's admission publishes
+  what it waits for, and in that run the test read it while it was null and failed with
+  `'NoneType' object has no attribute 'get'`. The module passed in the run of it that
+  followed. A wait in
+  the test for `waiting_for` to be published is the maintainer's to decide; the fix is a
+  change of its own.
+- **disposition:** none
+- **since:** 2026-11-30

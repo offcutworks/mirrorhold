@@ -13,7 +13,8 @@ sides; an encrypted remote compared by the engine's check of the encrypted form,
 a service that keeps no fingerprint read instead; a repair on a remote, its new copies read
 back by the same measure; the command line's words; a remote that cannot be reached, and one
 that stops answering as its marker or a shared destination's record is read, told from a
-record it will not serve while it answers. Without
+record it will not serve while it answers; and that both ask a request left unanswered again
+as an unattended activity does. Without
 the engine: the verification record's schema 3, the throughputs by measure, the estimate's
 rates for a remote read by download, the choice of a fingerprint kind, and the reminder a
 run's notice gives for a remote destination."""
@@ -26,7 +27,7 @@ from unittest import mock
 
 from support import endpoint, volume
 from test_engine_contract import obscured
-from test_remote_runs import RemoteRunCase, closed_port, unanswered_at, write
+from test_remote_runs import RemoteRunCase, closed_port, spied_reach, unanswered_at, write
 
 from mirrorhold.endpoints.endpoint import RemoteEndpoint
 from mirrorhold.endpoints.marker import MARKER_RELATIVE
@@ -147,6 +148,20 @@ class FingerprintTest(RemoteMaintenanceCase):
         self.assertIn("replaced: c.txt", self.said)
         self.assertEqual(self.files(root, record.versions_batch), {"c.txt": 7})
         self.assertEqual(self.verify_unread(job, restart=True).differ_total, 0)
+
+
+class AskingAgainTest(RemoteMaintenanceCase):
+    def test_a_verification_and_a_repair_ask_again_unattended(self):
+        job, _ = self.seeded("local")
+        plant(self.vol_s / "Work" / "c.txt", "CHARLIE")          # so the repair has a copy to replace
+        for target, act in (("mirrorhold.maintenance.verifier.reach", self.verify),
+                            ("mirrorhold.maintenance.repairer.reach", self.repair)):
+            with self.subTest(target=target):
+                patched, seen = spied_reach(target)
+                with patched:
+                    act(job)
+                self.assertEqual(len(seen), 1, seen)
+                self.assert_unattended(seen[0])
 
 
 class ReadTest(RemoteMaintenanceCase):

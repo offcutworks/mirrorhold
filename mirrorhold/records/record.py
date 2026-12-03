@@ -53,24 +53,29 @@ from ..wording import counted
 from .. import exchange
 
 RECORD_FORMAT = "mirrorhold-run-record"
-RECORD_SCHEMA = 6
+RECORD_SCHEMA = 7
 """Schema 2 added ``source_read`` and ``not_backed_up``, schema 3 ``versions_cleaned``
 and ``space``, schema 4 ``files_identical`` and ``bytes_identical`` among the done
-counts, schema 5 ``trash`` in ``versions_cleaned``, schema 6 ``encrypted``; an older record
-reads with the later fields absent (the source's reading unknown, no streak, no cleanup,
-the free space unknown, nothing found identical, no trash said, whether a remote encrypts
-not known)."""
-READABLE_SCHEMAS = (1, 2, 3, 4, 5, 6)
+counts, schema 5 ``trash`` in ``versions_cleaned``, schema 6 ``encrypted``, schema 7
+``to_delete_permanently`` among the planned counts and ``deleted_permanently`` among the done
+ones — the files of a first run confirmed to delete what its destination held, planned
+whatever came of it; an older record reads with the later fields
+absent (the source's reading unknown, no streak, no cleanup, the free space unknown, nothing
+found identical, no trash said, whether a remote encrypts not known, nothing deleted
+permanently)."""
+READABLE_SCHEMAS = (1, 2, 3, 4, 5, 6, 7)
 RUNS_DIR = "runs"
 MAX_LISTED = 1000
 """Skipped files and errors are listed up to this many; their totals are always kept."""
 MAX_PROBLEMS = 50
 
 PLANNED_KEYS = ("new_files", "changed_files", "files_to_copy", "bytes_to_copy", "deleted_files", "renames",
-                "unchanged", "kept", "temporaries", "destination_files")
+                "unchanged", "kept", "temporaries", "destination_files", "to_delete_permanently")
+_PLANNED_KEYS_BEFORE_7 = PLANNED_KEYS[:10]
 DONE_KEYS = ("files_copied", "bytes_copied", "moved_to_versions", "renamed", "temporaries_removed",
-             "files_identical", "bytes_identical")
+             "files_identical", "bytes_identical", "deleted_permanently")
 _DONE_KEYS_BEFORE_4 = DONE_KEYS[:5]
+_DONE_KEYS_BEFORE_7 = DONE_KEYS[:7]
 LEFT_KEYS = ("files_to_copy", "bytes_to_copy", "removals", "renames")
 
 
@@ -93,6 +98,10 @@ HOLDS_CONTENT_REASON = "destination-holds-content"
 """Recorded beside ``FIRST_RUN_REASON`` when the destination already held something: its
 first run needs the user's review of what is there, where one onto a folder holding
 nothing needs only their go-ahead."""
+
+MARKER_MISMATCH = "marker-mismatch"
+"""The reason a pair stopped untouched at a folder whose marker names another job or another
+destination — one a preview asked to take over can make this job's (``run.runner``)."""
 
 SHARED_RECORD_LOST = "shared-record-lost"
 """Recorded last, beside the reasons a pair stopped or waits, when the pair is a shared
@@ -158,7 +167,9 @@ class SourceRead:
 @dataclass(frozen=True)
 class VersionsCleaned:
     """What a run's version cleanup deleted from one destination: whole versions batches
-    older than ``keep_days`` days, the only permanent deletion the tool performs.
+    older than ``keep_days`` days — the tool's one standing permanent deletion; the other is
+    a first run's, of what its destination held and the source does not, which the user
+    confirmed in a preview (``done['deleted_permanently']``).
     ``batches``: the deleted batches' names, the first MAX_LISTED; ``problems``: what it
     could not delete or would not touch; ``trash``: the destination's service may keep
     what was deleted, counted against its space, until it removes it itself."""
@@ -299,7 +310,8 @@ class RunRecord:
             keys += ("versions_cleaned", "space")
         if schema >= 6:
             keys += ("encrypted",)
-        done_keys = DONE_KEYS if schema >= 4 else _DONE_KEYS_BEFORE_4
+        done_keys = DONE_KEYS if schema >= 7 else _DONE_KEYS_BEFORE_7 if schema >= 4 else _DONE_KEYS_BEFORE_4
+        planned_keys = PLANNED_KEYS if schema >= 7 else _PLANNED_KEYS_BEFORE_7
         require_keys(doc, "", keys)
         try:
             outcome = Outcome(doc["outcome"])
@@ -321,7 +333,8 @@ class RunRecord:
                 raise ContractError("encrypted", f"expected true, false or null, got {encrypted!r}")
         return cls(doc["run_id"], doc["job_id"], doc["job_name"], doc["marker_id"], doc["destination_index"],
                    doc["trigger"], doc["started"], doc["ended"], outcome, tuple(doc["reasons"]), doc["detail"],
-                   doc["engine_version"], _counts(doc["planned"], PLANNED_KEYS, "planned"),
+                   doc["engine_version"],
+                   {**dict.fromkeys(PLANNED_KEYS, 0), **_counts(doc["planned"], planned_keys, "planned")},
                    {**dict.fromkeys(DONE_KEYS, 0), **_counts(doc["done"], done_keys, "done")},
                    _counts(doc["left"], LEFT_KEYS, "left"),
                    doc["versions_batch"], tuple((str(p), str(r)) for p, r in doc["skipped"]), doc["skipped_total"],
@@ -340,6 +353,8 @@ class RunRecord:
         text = (f"{self.started}  destination {self.destination_index}  {self.outcome.value}{reasons}: "
                 f"{done['files_copied']} copied ({counted(done['bytes_copied'], 'byte')}){identical}, "
                 f"{done['moved_to_versions']} into versions, {done['renamed']} renamed")
+        if done.get("deleted_permanently"):
+            text += f", {done['deleted_permanently']} not in the source deleted permanently"
         if self.skipped_total:
             text += f", {self.skipped_total} skipped"
         repeated = self.repeatedly_unbacked

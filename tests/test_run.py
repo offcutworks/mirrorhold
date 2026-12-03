@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
@@ -36,7 +37,8 @@ from test_engine_contract import (CARRIED_NAMES, INSTALLED, MiB, current_user, d
                                   icacls, partials, wait_for, write_verbatim)
 
 from mirrorhold.endpoints.cloud import SyncKind, SyncRoot
-from mirrorhold.endpoints.marker import Marker, MarkerState, check_marker, marker_check, write_marker
+from mirrorhold.contract_errors import ContractError
+from mirrorhold.endpoints.marker import Marker, MarkerState, check_marker, marker_check, read_marker, write_marker
 from mirrorhold.endpoints.resolution import endpoint_from_path
 from mirrorhold.endpoints.shared import read_shared, shared_path
 from mirrorhold.endpoints.volumes import DriveKind, FixedVolumeSource, default_volume_source, drive_name, find_by_mount
@@ -56,8 +58,8 @@ from mirrorhold.records import admission
 from mirrorhold.run import apply, runner
 from mirrorhold.run.apply import PASSED_OVER, VersionsBatch, apply_pair
 from mirrorhold.run.control import RunControl, StatusPump
-from mirrorhold.run.gate import judge
-from mirrorhold.run.confirmation import Content
+from mirrorhold.run.gate import Verdict, judge
+from mirrorhold.run.confirmation import Content, PairConfirmation, Ticket, save_ticket
 from mirrorhold.run.launch import EXIT_STARTED_NORMALLY, run_arguments
 from mirrorhold.run.put_back import newest_batch, put_back
 from mirrorhold.run.runner import RunError, RunOptions, preview_job, run_job, ticket_for
@@ -306,8 +308,9 @@ class FirstBackupTest(RunCase):
 
 class LeaveTest(RunCase):
     """A first run into a folder that already holds what the source does not leaves that
-    where it is by default, by that run and every later one; moving it into versions is the
-    other choice (the maintainer's decisions of 2026-10-10)."""
+    where it is by default, by that run and every later one; moving it into versions, and
+    deleting it permanently, are the other choices (the maintainer's decisions of 2026-10-10
+    and 2026-11-27)."""
 
     FOREIGN = {"Windows/System32/kernel.dll": "the operating system", "Users/someone/letter.docx": "someone's",
                "Photos/old.jpg": "an old photo"}
@@ -326,7 +329,7 @@ class LeaveTest(RunCase):
             write(self.dst, rel, data)
         os.utime(self.dst / "Photos" / "a.jpg", ns=(1_600_000_000_000_000_000,) * 2)
         pair = self.preview().pairs[0].assessment
-        self.assertEqual([a.content for a in pair.alternatives], [Content.LEAVE, Content.MOVE])
+        self.assertEqual([a.content for a in pair.alternatives], [Content.LEAVE, Content.MOVE, Content.DELETE])
         self.assertEqual((pair.content, pair.withheld, pair.sharing.left), (Content.LEAVE, "", ("Photos\\old.jpg",)))
         record = self.confirm()
         self.assertEqual(record.outcome, Outcome.COMPLETED, record)
@@ -493,6 +496,142 @@ class LostRecordTest(RunCase):
         self.assertEqual((record.outcome, record.reasons), (Outcome.STOPPED, ("shared-record-unreadable",)))
         self.assertEqual(tree(self.dst), before)
         self.assertEqual(self.record_of_what_is_left().own, ("letter.txt", "Photos"), "the record is intact")
+
+
+class DeleteTest(RunCase):
+    """A first run into a folder that already holds what the source does not may delete that
+    permanently before anything is copied, freeing its space — only where the user confirmed
+    it in a preview's ticket (the maintainer's decision of 2026-11-27)."""
+
+    STRAY = {"stray.txt": "not in the source", "Old/deep/a.bin": "a whole folder the source does not hold"}
+
+    def holding(self):
+        write(self.src, "same.txt", "same")
+        write(self.src, "changed.txt", "the source's own, longer")
+        write(self.dst, "changed.txt", "old")
+        for rel, data in self.STRAY.items():
+            write(self.dst, rel, data)
+
+    def marker(self):
+        return marker_check(self.dst, self.job.job_id, self.job.destinations[0].marker_id)
+
+    def test_deleting_is_offered_never_chosen_and_deletes_before_the_copy(self):
+        self.holding()
+        os.chmod(self.dst / "stray.txt", stat.S_IREAD)       # a copy keeps Windows' read-only attribute
+        preview = self.preview()
+        pair = preview.pairs[0].assessment
+        self.assertEqual([a.content for a in pair.alternatives], [Content.LEAVE, Content.MOVE, Content.DELETE])
+        self.assertIs(pair.content, Content.LEAVE, "deleting is never the preview's own answer")
+        self.assertEqual(pair.alternatives[2].decision.freed, sum(len(v) for v in self.STRAY.values()))
+        self.assertEqual(pair.alternatives[1].decision.freed, 0, "moving into versions frees nothing")
+        ticket = ticket_for(self.store, preview, {1: Content.DELETE})
+        self.assertIs(ticket.pairs[self.job.destinations[0].marker_id].content, Content.DELETE)
+        record = self.only(self.run_now(ticket_id=ticket.ticket_id))
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        self.assertEqual(tree(self.dst), ["changed.txt", "same.txt"])
+        self.assertEqual(self.versions(), ["changed.txt"], "a replaced copy still moves into versions")
+        self.assertEqual((record.done["deleted_permanently"], record.done["moved_to_versions"],
+                          record.left["removals"]), (2, 1, 0))
+        state, marker = self.marker()
+        self.assertEqual((state, marker.shared), (MarkerState.MATCH, False))
+        stored = [r for r in read_records(self.layout, self.job.job_id) if r.run_id == record.run_id]
+        self.assertEqual(stored, [record], "a record of schema 7 reads back as written")
+
+    def test_a_preview_asked_to_delete_plans_it_and_its_own_ticket_confirms_it(self):
+        self.holding()
+        preview = preview_job(self.store, self.job.job_id, volume_source=self.volumes, sync_roots=(),
+                              content=Content.DELETE)
+        self.assertIs(preview.pairs[0].assessment.content, Content.DELETE)
+        record = self.only(self.run_now(ticket_id=preview.ticket.ticket_id))
+        self.assertEqual((record.outcome, record.done["deleted_permanently"]), (Outcome.COMPLETED, 2), record)
+        self.assertEqual(self.versions(), ["changed.txt"])
+        write(self.dst, "later.txt", "put there since")
+        again = self.only(self.run_now())
+        self.assertEqual((again.outcome, again.done["deleted_permanently"]), (Outcome.COMPLETED, 0), again)
+        self.assertIn("later.txt", self.versions(), "the folder is the job's whole: later arrivals move into versions")
+
+    def test_deleting_frees_the_space_leaving_or_moving_lacks(self):
+        self.holding()
+        write(self.dst, "Old/big.bin", os.urandom(512 * 1024))
+        needed = self.preview().pairs[0].assessment.alternatives[1].decision.bytes_needed
+        self.volumes = FixedVolumeSource((self.s, replace(self.d, free_bytes=needed - 256 * 1024)))
+        preview = self.preview()
+        pair = preview.pairs[0].assessment
+        self.assertEqual([a.decision.verdict for a in pair.alternatives],
+                         [Verdict.STOP, Verdict.STOP, Verdict.AWAIT_CONFIRMATION])
+        self.assertIsNone(preview.ticket, "nothing the preview planned can run")
+        ticket = ticket_for(self.store, preview, {1: Content.DELETE})
+        record = self.only(self.run_now(ticket_id=ticket.ticket_id))
+        self.assertEqual((record.outcome, record.done["deleted_permanently"]), (Outcome.COMPLETED, 3), record)
+        self.assertEqual(tree(self.dst), ["changed.txt", "same.txt"])
+
+    @unittest.skipUnless(WINDOWS, "holding a file without sharing")
+    def test_a_folder_deleted_in_part_counts_what_went_and_reports_once(self):
+        self.holding()
+        write(self.dst, "Old/held.bin", "held open by another program")
+        ticket = ticket_for(self.store, self.preview(), {1: Content.DELETE})
+        with Held(self.dst / "Old" / "held.bin"):
+            record = self.only(self.run_now(ticket_id=ticket.ticket_id))
+        left = tree(self.dst / "Old")
+        self.assertIn("held.bin", left)
+        self.assertEqual(record.done["deleted_permanently"], 1 + 2 - len(left), record)
+        olds = [e for e in record.errors if e.startswith("Old")]
+        self.assertEqual(len(olds), 1, record.errors)
+        self.assertRegex(olds[0], rf"^Old: {len(left)} files? could not be deleted: ")
+        self.assertNotIn("stray.txt", tree(self.dst))
+
+    def test_what_appeared_since_the_preview_holds_the_whole_first_run_nothing_deleted(self):
+        self.holding()
+        ticket = ticket_for(self.store, self.preview(), {1: Content.DELETE})
+        write(self.dst, "new/arrival.txt", "appeared since the preview")
+        before = tree(self.dst)
+        record = self.only(self.run_now(ticket_id=ticket.ticket_id))
+        self.assertEqual((record.outcome, record.reasons),
+                         (Outcome.HELD, ("first-run", "not-in-confirmed-plan", "destination-holds-content")))
+        self.assertEqual((tree(self.dst), record.done["deleted_permanently"]), (before, 0))
+        self.assertIs(self.marker()[0], MarkerState.MISSING)
+
+    def test_nothing_but_a_ticket_deletes(self):
+        self.holding()
+        before = tree(self.dst)
+        for options in ({}, {"unattended": True}, {"first_backup": True}):
+            with self.subTest(options=options):
+                record = self.only(self.run_now(**options))
+                self.assertIs(record.outcome, Outcome.HELD, record)
+                self.assertEqual(tree(self.dst), before)
+        with self.assertRaises(RunError):
+            self.run_now(unattended=True, ticket_id="abc")
+
+    def test_deleting_is_withheld_where_moving_is(self):
+        write(self.src, "a.txt", "a")
+        write(self.dst, "Inner/data.txt", "another job's source")
+        inner = new_job("Inner", endpoint(self.d, "Backup\\Inner"), [endpoint(self.s, "InnerCopy")])
+        self.store.save(self.store.load().contents.with_job(inner))
+        preview = preview_job(self.store, self.job.job_id, volume_source=self.volumes, sync_roots=(),
+                              content=Content.DELETE)
+        self.assertIs(preview.pairs[0].assessment.content, Content.LEAVE, "not offered, whatever was asked")
+        with self.assertRaisesRegex(RunError, "deleting what it holds permanently is not offered"):
+            ticket_for(self.store, preview, {1: Content.DELETE})
+        self.assertEqual(self.only(self.run_now(ticket_id=preview.ticket.ticket_id)).outcome, Outcome.COMPLETED)
+        self.assertEqual(tree(self.dst), ["Inner\\data.txt", "a.txt"])
+
+    def test_a_lost_record_offers_no_deletion_and_a_ticket_naming_one_confirms_nothing(self):
+        write(self.src, "Photos/a.jpg", "a")
+        write(self.dst, "Windows/kernel.dll", "the operating system")
+        self.assertEqual(self.confirm().outcome, Outcome.COMPLETED)
+        self.assertTrue(self.marker()[1].shared)
+        shared_path(self.dst).unlink()
+        write(self.src, "new.txt", "new")
+        preview = self.preview()
+        with self.assertRaisesRegex(RunError, "deleting what it holds permanently is not offered"):
+            ticket_for(self.store, preview, {1: Content.DELETE})
+        forged = replace(preview.ticket, pairs={m: replace(c, content=Content.DELETE)
+                                                for m, c in preview.ticket.pairs.items()})
+        save_ticket(self.layout, forged)
+        before = tree(self.dst)
+        record = self.only(self.run_now(ticket_id=forged.ticket_id))
+        self.assertIs(record.outcome, Outcome.HELD, record)
+        self.assertEqual(tree(self.dst), before)
 
 
 class RefusedAtTheRunTest(RunCase):
@@ -732,6 +871,115 @@ class PairOutcomeTest(RunCase):
         result = self.run_now(unattended=True)
         self.assertEqual((result.disabled, result.records), (True, ()))
         self.assertEqual(read_records(self.layout, self.job.job_id), [])
+
+
+class TakeOverTest(RunCase):
+    """A folder another job's marker names is taken over only by a run a preview asked to
+    take it over confirmed, only while no job in the job file has it as a destination, and
+    only while the folder still carries the marker that preview found."""
+
+    def left_behind(self, marker=Marker("f" * 32, "e" * 32)):
+        write(self.src, "a.txt", "a")
+        write(self.dst, "theirs.txt", "the other job's file")      # a size of its own: never taken for a rename
+        write_marker(self.dst, marker)
+        return marker
+
+    def take_over(self, **kwargs):
+        return preview_job(self.store, self.job.job_id, volume_source=self.volumes, sync_roots=(), take_over=True,
+                           **kwargs)
+
+    def mine(self):
+        return check_marker(self.dst, self.job.job_id, self.job.destinations[0].marker_id)
+
+    def test_a_folder_a_removed_job_left_is_taken_over_through_a_confirmed_preview(self):
+        old = self.left_behind()
+        plain = self.preview().pairs[0].assessment
+        self.assertEqual((plain.reasons, plain.take_over_refused, plain.takeover), (("marker-mismatch",), "", None))
+        preview = self.take_over()
+        pair = preview.pairs[0].assessment
+        self.assertEqual((pair.takeover, pair.first_run, pair.outcome), (old, True, Outcome.HELD))
+        self.assertEqual(preview.ticket.pairs[self.job.destinations[0].marker_id].takes_over,
+                         (old.job_id, old.marker_id))
+        self.assertEqual(read_marker(self.dst), old)               # a preview changes nothing
+        self.assertEqual(self.only(self.run_now()).reasons, ("marker-mismatch",))   # nor does a run without it
+        record = self.only(self.run_now(ticket_id=preview.ticket.ticket_id))
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        self.assertIs(self.mine(), MarkerState.MATCH)
+        self.assertEqual(tree(self.dst), ["a.txt", "theirs.txt"])  # left where it is: the preview's own answer
+        self.assertIn(".mirrorhold\\marker.json", self.versions())
+
+    def test_moving_what_the_folder_holds_is_offered_too(self):
+        self.left_behind()
+        preview = self.take_over(content=Content.MOVE)
+        record = self.only(self.run_now(ticket_id=preview.ticket.ticket_id))
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        self.assertEqual(tree(self.dst), ["a.txt"])
+        self.assertEqual(sorted(self.versions()), [".mirrorhold\\marker.json", "theirs.txt"])
+
+    def test_a_destination_removed_from_this_job_and_added_again_is_taken_over(self):
+        self.left_behind(Marker(self.job.job_id, "e" * 32))
+        record = self.only(self.run_now(ticket_id=self.take_over().ticket.ticket_id))
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        self.assertIs(self.mine(), MarkerState.MATCH)
+
+    def test_the_other_jobs_record_and_definition_move_into_versions_and_its_versions_stay(self):
+        self.left_behind(Marker("f" * 32, "e" * 32, shared=True))
+        write(self.dst, ".mirrorhold\\shared.json", "the other job's record")
+        write(self.dst, ".mirrorhold\\job.json", "the other job's definition")
+        write(self.dst, ".mirrorhold\\versions\\2026-01-01T00-00-00Z\\old.txt", "the other job's version")
+        record = self.only(self.run_now(ticket_id=self.take_over().ticket.ticket_id))
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        moved = [p for p in self.versions() if p.startswith(".mirrorhold\\")]
+        self.assertEqual(sorted(moved), [".mirrorhold\\job.json", ".mirrorhold\\marker.json",
+                                         ".mirrorhold\\shared.json"])
+        self.assertIn("old.txt", self.versions())
+        self.assertIn(self.job.job_id, (self.dst / ".mirrorhold" / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(read_shared(self.dst, self.job.job_id, self.job.destinations[0].marker_id).own,
+                         ("a.txt",))
+        self.assertEqual(tree(self.dst), ["a.txt", "theirs.txt"])
+
+    def test_a_folder_a_job_in_the_job_file_has_as_a_destination_is_never_taken_over(self):
+        other = new_job("Other", endpoint(self.s, "Work"), [endpoint(self.d, "Elsewhere")])
+        self.store.save(StoreContents((self.job, other)))
+        mark = self.left_behind(Marker(other.job_id, other.destinations[0].marker_id))
+        self.assertIn('the job "Other"', self.preview().pairs[0].assessment.take_over_refused)
+        preview = self.take_over()
+        pair = preview.pairs[0].assessment
+        self.assertEqual((pair.outcome, pair.reasons, pair.takeover), (Outcome.STOPPED, ("marker-mismatch",), None))
+        self.assertIn('it cannot be taken over: the job "Other" in this job file has it as a destination', pair.detail)
+        self.assertIsNone(preview.ticket)
+        self.assertEqual(read_marker(self.dst), mark)
+        self.assertEqual(tree(self.dst), ["theirs.txt"])
+
+    def test_a_run_takes_over_only_the_marker_its_preview_found(self):
+        self.left_behind()
+        ticket = self.take_over().ticket
+        changed = Marker("c" * 32, "d" * 32)
+        write_marker(self.dst, changed)
+        record = self.only(self.run_now(ticket_id=ticket.ticket_id))
+        self.assertEqual((record.outcome, record.reasons), (Outcome.STOPPED, ("marker-mismatch",)))
+        self.assertIn("its marker changed since the preview", record.detail)
+        self.assertEqual(read_marker(self.dst), changed)
+        self.assertEqual(tree(self.dst), ["theirs.txt"])
+
+
+class TicketTakesOverTest(unittest.TestCase):
+    """A ticket's ``takes_over`` is optional within its schema: written only where a first
+    run takes a folder over, read back as written, absent read as none."""
+
+    def test_takes_over_round_trips_and_is_optional(self):
+        taken = PairConfirmation(True, frozenset({"x"}), Content.LEAVE, ("f" * 32, "e" * 32))
+        plain = PairConfirmation(False, frozenset())
+        ticket = Ticket("t", "j" * 32, "2026-11-30T00:00:00Z", {"m1": taken, "m2": plain})
+        doc = ticket.to_document()
+        self.assertNotIn("takes_over", doc["pairs"]["m2"])
+        self.assertEqual(Ticket.from_document(doc), ticket)
+
+    def test_a_malformed_takes_over_is_refused(self):
+        doc = Ticket("t", "j" * 32, "2026-11-30T00:00:00Z", {"m1": PairConfirmation(True, frozenset())}).to_document()
+        doc["pairs"]["m1"]["takes_over"] = "f" * 32
+        with self.assertRaises(ContractError):
+            Ticket.from_document(doc)
 
 
 class DestinationSwitchRunTest(RunCase):

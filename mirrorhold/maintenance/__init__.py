@@ -6,7 +6,9 @@ Background
 ----------
 Every removal or replacement a run makes on a destination is a move into that run's
 versions batch, so versions accumulate. A job may opt in to deleting batches older than
-N days: the only permanent deletion the tool performs. And a run judges change by
+N days: the only permanent deletion the tool performs by itself — the other, a first
+run's of what its folder held and the source does not, is the user's answer in a
+preview (``run.runner``). And a run judges change by
 size and modification time alone, so a copy damaged on its drive — a bad sector, a
 flipped bit — keeps both and no run ever copies it again; a full verification reads
 both copies of every file in full and compares their contents, with a per-job

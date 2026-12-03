@@ -273,7 +273,8 @@ class _Repairer:
         """The remote folder's storage through a session opened for the repair's length;
         RepairError, with why, when the configuration cannot be opened or the folder cannot be
         reached."""
-        self.remotes = reach(contents.preferences, self.store.path, [remote])
+        self.remotes = reach(contents.preferences, self.store.path, [remote],
+                             asking=self.control.asking())
         setup = self.remotes.setup
         if setup.state is not SetupState.READY:
             raise RepairError(setup.reason)

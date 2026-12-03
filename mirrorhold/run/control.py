@@ -8,7 +8,8 @@ engine through its adapter. A paused activity uses no drive, and others may have
 its drives meanwhile, so one asked to work again stays paused until it has them back
 (``pause_wanted``). The pump also takes the engine's live statistics into the published
 status, except while the engine is suspended; a place in line a caller moved it to reaches
-its status as it reads what they want.
+its status as it reads what they want. A cancel also ends a remote session's wait before it
+asks a request again (``RunControl.asking``).
 
 What the status counts as done while the engine works is what it processed: the files
 it copied and the files it compared and found identical, with their bytes. The rate is
@@ -23,6 +24,7 @@ import time
 from typing import Callable, Optional
 
 from ..engine.rclone import Transfer, TransferStats
+from ..engine.remote import Asking, unattended
 from ..records.admission import ADMISSION_INTERVAL, stay_paused, take_back
 from ..records.status import CancelMode, LiveStatus, StatusBoard, Wanted
 
@@ -76,6 +78,12 @@ class RunControl:
     @property
     def cancel(self) -> Optional[CancelMode]:
         return self.wanted.cancel
+
+    def asking(self) -> Asking:
+        """How the activity's remote sessions ask again a request left unanswered: unattended,
+        the waiting ended once a cancel, graceful or immediate, is wanted — a graceful one
+        stops at the next safe point, and a wait on a silent service is no file in flight."""
+        return unattended(lambda: self.cancel is not None)
 
     def wait_change(self, timeout: float) -> None:
         with self._changed:

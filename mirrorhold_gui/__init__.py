@@ -71,9 +71,10 @@ Structure
     preview_model.py   PreviewWorker (a preview on its own thread, cancellable) and
                        summarise(): a preview's result in words (how the run will read
                        the source, changed files of the same size compared first, names
-                       left out listed, a first run's two answers over what its folder
-                       already holds), its run buttons; ticket_to_run(): the ticket for
-                       the answers given.
+                       left out listed, a first run's three answers over what its folder
+                       already holds), its run buttons; with_choices(): the preview as
+                       the answers chosen show it; ticket_to_run(): the ticket for the
+                       answers given.
     preview_view.py    The preview and confirmation window, its choice, and its lists.
     runs_model.py      A run's, a verification's or a repair's status in words — the counts of
                        the steps before the copy, files found identical counted as
@@ -285,9 +286,12 @@ Caveats
   is confirmed through the preview, as one into a folder holding something is.
 - A first run into a folder holding what the source does not is answered in the preview:
   leave that where it is (the preview's own answer, and the only one offered where the
-  core protects a folder inside) or move it into versions. Another answer than the
-  preview's has the core write the ticket for it (``runner.ticket_for``); the run is
-  started as always, so the way a run is started never carries the answer.
+  core protects a folder inside), move it into versions, or delete it permanently before
+  anything is copied, which frees its space and is asked once more before the run starts.
+  The destination's first line and the run buttons follow the answer chosen, since
+  deleting may run where the others cannot. Another answer than the preview's has the core
+  write the ticket for it (``runner.ticket_for``); the run is started as always, so the
+  way a run is started never carries the answer.
 - Groups only arrange the list: a group's run is its jobs' runs, admitted like any
   others, so jobs on one drive take turns there or share its speed, as the user's choice
   and the drive's kind — as Windows reports it or as the user marked it — say

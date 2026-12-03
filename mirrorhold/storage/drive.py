@@ -196,7 +196,14 @@ class DriveStorage(DestinationStorage):
         os.rename(self.path(old), target)
 
     def remove_file(self, relative: str) -> None:
-        os.remove(self.path(relative))
+        """A read-only file — a copy keeps Windows' read-only attribute — is made writable
+        first; a link is removed as it is, since making it writable would change what it
+        points at."""
+        where = self.path(relative)
+        info = os.lstat(where)
+        if not is_link(info):
+            _writable(str(where), _attributes(info))
+        os.remove(where)
 
     def remove_empty_tree(self, relative: str) -> bool:
         where = self.path(relative)

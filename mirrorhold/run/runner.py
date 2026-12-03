@@ -63,30 +63,45 @@ itself and has Windows' shutdown screen name it when the user's choices say so (
 A pair's first run is confirmed by the user alone (``run.gate``): by the ticket of a
 preview the user confirmed (``RunOptions.ticket_id``), or, onto a destination that holds
 nothing when the run lists it, by the user's go-ahead for a first backup
-(``RunOptions.first_backup``); an unattended run confirms nothing.
+(``RunOptions.first_backup``); an unattended run confirms nothing. So nothing but a ticket
+deletes permanently what a destination held, and only the files the ticket names: one the
+run finds that the ticket does not name holds the whole first run again, nothing written.
 
 A first run onto a destination that already holds what the source does not is planned
-both ways by its preview (``PairAssessment.alternatives``): leaving that where it is —
-the default — or moving it into versions; the ticket carries the user's choice
-(``confirmation.Content``). Left, the destination is **shared**: its marker says so, a
-record beside it names what the job owns (``endpoints.shared``), and that run and every
-later one list, plan and apply only the job's part of it (``planning.sharing``), the
-record updated before anything is applied. Moved — or when there was nothing to leave —
-the destination is the job's whole.
+three ways by its preview (``PairAssessment.alternatives``): leaving that where it is —
+the default — moving it into versions, or deleting it permanently before anything is
+copied, which frees its space (the maintainer's decision of 2026-11-27); the ticket carries
+the user's choice (``confirmation.Content``), and only a ticket confirms deleting. Left, the
+destination is **shared**: its marker says so, a record beside it names what the job owns
+(``endpoints.shared``), and that run and every later one list, plan and apply only the job's
+part of it (``planning.sharing``), the record updated before anything is applied. Moved or
+deleted — or when there was nothing to leave — the destination is the job's whole. Deleting
+is offered wherever moving is, and withheld wherever moving is, for the same reason.
 
 A shared destination whose record is lost (``endpoints.shared.SharedLost``) no longer says
 what is the job's there, so its run is a first run again (``PairAssessment.rebuild``): it
-leaves what the source does not hold where it is — moving is not offered, the folder's
-first run having left it — and waits, as any first run does, for the user to confirm it in
+leaves what the source does not hold where it is — moving and deleting are not offered, the
+folder's first run having left it — and waits, as any first run does, for the user to confirm it in
 a preview. Confirmed, it moves what is left of the lost record into its versions batch and
 writes the record anew. What the job backed up there whose source copies are gone since
 is then left too. A record another program holds stops the run untouched; it is read
 again next time.
 
+A folder whose marker names another job, or another destination, stops every run
+untouched — unless the user takes it over. A preview asked to (``preview_job``'s
+``take_over``) plans it as this job's first run there, every way like any first run onto
+what the source does not hold, when no destination of the job file has that marker
+(``_foreign``): its job, or the destination, was removed, or the job is another
+computer's. Its ticket names that marker, and the run it confirms takes over only a folder
+still carrying it: it moves the other job's marker, shared record and definition into its
+versions batch and writes this job's. That job's versions and records stay, its versions
+batches this job's from then on.
+
 Some folders inside a destination are never moved or written into (``protected_folders``):
 a synchronised folder, another job's source, a folder Windows or this tool needs. Such a
 destination's first run is offered only to leave. A run stops at one, nothing touched,
-when the destination is the job's whole, when its first run was confirmed to move, or
+when the destination is the job's whole, when its first run was confirmed to move or
+delete, or
 when the folder lies beneath a top-level name the job owns or the source holds — unless
 the job's exclusions hide it, the folder itself or a folder holding it
 (``EntryFilter.hiding``). A hidden one neither listing sees, and no folder holding it
@@ -134,7 +149,8 @@ from typing import (Callable, ContextManager, Dict, FrozenSet, Iterator, List, M
 from ..contract_errors import ContractError
 from ..endpoints.cloud import SyncKind, SyncRoot, sync_root_endpoints
 from ..endpoints.endpoint import VolumeIdentity
-from ..endpoints.marker import MANAGEMENT_DIR, Marker, MarkerState, marker_check, write_marker
+from ..endpoints.marker import (MANAGEMENT_DIR, MARKER_FILE, Marker, MarkerError, MarkerState, marker_check,
+                                read_marker, write_marker)
 from ..endpoints.resolution import Presence, Resolution, resolve
 from ..endpoints.shared import SHARED_FILE, SharedError, SharedLost, SharedRecord, read_shared, write_shared
 from ..endpoints.system import system_folder_endpoints
@@ -160,7 +176,8 @@ from ..remotes.reach import Reached, reach
 from ..records import diagnostics
 from ..records.admission import ADMISSION_INTERVAL, PUBLISH_PATIENCE, Claim, activity_claim, admit, worked_on
 from ..records.lock import holding
-from ..records.record import (DONE_KEYS, LEFT_KEYS, PLANNED_KEYS, SHARED_RECORD_LOST, Outcome, RunRecord, SourceRead,
+from ..records.record import (DONE_KEYS, LEFT_KEYS, MARKER_MISMATCH, PLANNED_KEYS, SHARED_RECORD_LOST, Outcome,
+                              RunRecord, SourceRead,
                               capped, last_counted, read_records, throughputs, unbacked_streaks, utc_now,
                               write_record)
 from ..records.status import (KIND_RUN, CancelMode, LiveStatus, Phase, StatusBoard, engine_list_path,
@@ -186,7 +203,12 @@ SYSTEM_FOLDER_CODE = "destination-contains-system-folder"
 SHARED_RECORD_UNREADABLE = "shared-record-unreadable"
 """A shared destination stopped, untouched, because its record cannot be read now."""
 REBUILD_WITHHELD = "this folder's first run left what it held where it is"
-"""Why a run making a lost record again does not offer to move what the folder holds."""
+"""Why a run making a lost record again does not offer to move or delete what the folder holds."""
+WHOLE_ANSWERS = {Content.MOVE: "moving what it holds into versions",
+                 Content.DELETE: "deleting what it holds permanently"}
+"""The answers that make a first run's destination the job's whole, as a refusal names them."""
+TAKE_OVER_REFUSED = "it cannot be taken over"
+"""Introduces why a folder another job's marker names cannot be taken over, in a stop's detail."""
 
 UNBACKED_SOURCE_SKIPS = (SkipReason.UNREADABLE, SkipReason.UNLISTABLE)
 """Source entries skipped for a reason a later run can overcome; a cloud-only file and a
@@ -283,10 +305,12 @@ class PairAssessment:
     detail: str = ""
     cleanup: Optional[CleanupReport] = None           # the job's version cleanup: deleted (a run), or measured
     sharing: Optional[Sharing] = None                 # a shared destination's: the job's part, its record after the run
-    content: Optional[Content] = None                 # a previewed first run's choice: what ``plan`` is by
+    content: Optional[Content] = None                 # a first run's choice, previewed or confirmed: what ``plan`` is by
     alternatives: Tuple[Alternative, ...] = ()        # a preview's, for a first run onto what the source does not hold
-    withheld: str = ""                                # why moving that into versions is not offered, as a clause
+    withheld: str = ""                                # why moving or deleting that is not offered, as a clause
     rebuild: str = ""                                 # why a shared destination's record is lost, when it is
+    takeover: Optional[Marker] = None                 # the other job's marker this pair's first run replaces
+    take_over_refused: str = ""                       # at another job's marker: why it cannot be taken over
 
     @property
     def root(self) -> Optional[Path]:
@@ -296,9 +320,10 @@ class PairAssessment:
 
     @property
     def first_run(self) -> bool:
-        """No marker yet, or a shared destination whose record was lost: either way what
-        the folder holds is judged afresh, and the run waits for the user's confirmation."""
-        return self.marker is MarkerState.MISSING or bool(self.rebuild)
+        """No marker yet, a shared destination whose record was lost, or a folder another
+        job's marker names that this job takes over: either way what the folder holds is
+        judged afresh, and the run waits for the user's confirmation."""
+        return self.marker is MarkerState.MISSING or bool(self.rebuild) or self.takeover is not None
 
 
 @dataclass(frozen=True)
@@ -479,6 +504,14 @@ def _remote_space(storage: DestinationStorage, cleanup: Optional[CleanupReport] 
     return Space(free + freed)
 
 
+def _frees(storage: DestinationStorage, plan: PairPlan) -> int:
+    """The bytes a first run confirmed to delete permanently what the source does not hold
+    frees before it copies: those files' logical sizes, so the cluster slack they free too
+    is margin; none where the destination may keep what is deleted (``may_keep_deleted``),
+    as for the version cleanup."""
+    return 0 if storage.may_keep_deleted else sum(entry.size for entry in plan.deleted)
+
+
 def _measured(pair: "PairAssessment") -> Union[VolumeInfo, Space]:
     """The destination as a gate without a ``Room`` judges it: its volume as resolved, or a
     remote's space asked of its service now (``_remote_space``), with what the cleanup would
@@ -553,7 +586,8 @@ def _assess_pair(job: Job, index: int, source: _Source, volumes: Sequence[Volume
                  listed: Optional[ListingProgress] = None, versions: Optional[VersionsCare] = None,
                  examined: Optional[SignatureProgress] = None, room: Optional[Room] = None,
                  first_backup: bool = False, protected: Sequence[Contained] = (),
-                 choose: Optional[Content] = None, remotes: Optional[Reached] = None) -> PairAssessment:
+                 choose: Optional[Content] = None, remotes: Optional[Reached] = None,
+                 take_over: bool = False, owners: Mapping[Tuple[str, str], str] = {}) -> PairAssessment:
     """``listed`` and ``examined`` follow the destination's listing and the signature
     reads; a ``RunCancelled`` either raises ends the pair as cancelled. ``room`` gives the
     gate the destination's drive; without it the gate judges the volume as resolved, or a
@@ -561,9 +595,13 @@ def _assess_pair(job: Job, index: int, source: _Source, volumes: Sequence[Volume
     ``first_backup``: the user's go-ahead for a first run onto this destination, should it
     hold nothing. ``protected``: the folders inside the destination no run may move or
     write into (``protected_folders``). ``choose``: a preview's — a first run onto what the
-    source does not hold is planned both ways, ``plan`` by this choice unless moving is not
-    offered. ``remotes``: the session a remote destination is reached through, and what the
-    engine said of it."""
+    source does not hold is planned all three ways, ``plan`` by this choice unless it is not
+    offered; a confirmed first run's choice is its ticket's (``pair.content``). ``remotes``:
+    the session a remote destination is reached through, and what the engine said of it. ``take_over``: a preview's — a folder another job's marker names is
+    planned as this job's first run there, unless a job in the job file still has it as a
+    destination (``owners``, by ``_owners``); a confirmed run takes over only the marker its
+    ticket names (``PairConfirmation.takes_over``). Taken over or not, such a pair says
+    why it could not be (``take_over_refused``), "" where a preview asked to may."""
     destination = job.destinations[index - 1]
     pair = PairAssessment(index, destination)
     if source.outcome is not None:
@@ -591,10 +629,22 @@ def _assess_pair(job: Job, index: int, source: _Source, volumes: Sequence[Volume
         pair.marker, marker = marker_check(pair.storage, job.job_id, destination.marker_id)
     except StorageError as exc:              # only a remote raises it: it stopped answering
         return _fail_unworked(pair, exc)
-    if pair.marker in (MarkerState.MISMATCH, MarkerState.UNREADABLE):
-        pair.outcome, pair.reasons = Outcome.STOPPED, (f"marker-{pair.marker.value}",)
-        pair.detail = ("this folder belongs to another job or another destination"
-                       if pair.marker is MarkerState.MISMATCH else "the destination's marker cannot be read")
+    if pair.marker is MarkerState.MISMATCH:
+        expected = confirmation.takes_over if confirmation is not None else None
+        try:
+            found, pair.take_over_refused = _foreign(pair, owners, expected)
+        except StorageError as exc:          # only a remote raises it: it stopped answering
+            return _fail_unworked(pair, exc)
+        if found is not None and (take_over or expected is not None):
+            pair.takeover = found
+        else:
+            pair.outcome, pair.reasons = Outcome.STOPPED, (MARKER_MISMATCH,)
+            pair.detail = "this folder belongs to another job or another destination" + (
+                f"; {TAKE_OVER_REFUSED}: {pair.take_over_refused}" if pair.take_over_refused else "")
+            return pair
+    elif pair.marker is MarkerState.UNREADABLE:
+        pair.outcome, pair.reasons = Outcome.STOPPED, ("marker-unreadable",)
+        pair.detail = "the destination's marker cannot be read"
         return pair
     record = None
     if marker is not None and marker.shared:
@@ -610,9 +660,11 @@ def _assess_pair(job: Job, index: int, source: _Source, volumes: Sequence[Volume
             return _fail_unworked(pair, exc)
     granted, content = None, None
     if (confirmation is not None and confirmation.first_run == pair.first_run
-            and not (pair.rebuild and confirmation.content is Content.MOVE)):
+            and not (pair.rebuild and confirmation.content is not None and confirmation.content.whole)):
         granted, content = confirmation.removals, confirmation.content
-    whole = (pair.marker is MarkerState.MATCH and record is None and not pair.rebuild) or content is Content.MOVE
+        pair.content = content
+    whole = ((pair.marker is MarkerState.MATCH and record is None and not pair.rebuild)
+             or (content is not None and content.whole))
     entry_filter = EntryFilter.for_source(job.source)
     hit, hidden = _protection(protected, source.listing, record.own if record is not None else (), whole,
                               entry_filter)
@@ -668,18 +720,22 @@ def _assess_pair(job: Job, index: int, source: _Source, volumes: Sequence[Volume
         with room(pair) if room is not None else nullcontext((measured, 0)) as (volume, reserved):
             pair.decision = judge(pair.plan, holds=job.holds, first_run=pair.first_run, destination=volume,
                                   confirmed=granted, reserved=reserved, first_backup=first_backup,
-                                  holds_content=holds_content)
+                                  holds_content=holds_content,
+                                  frees=_frees(pair.storage, pair.plan) if content is Content.DELETE else 0)
     except StorageError as exc:              # only a remote raises it: its space could not be asked
         return _fail_unworked(pair, exc)
     if left_view is not None:
+        room_now = measured if measured is not None else _measured(pair)
         left_plan = _plan(source.listing, pair.listing, left_view, window, trust, hidden)
         left_plan = left_plan.with_signature_losses(lost & {c.destination.key for c in left_plan.changed})
         left = Alternative(Content.LEAVE, left_plan, judge(left_plan, holds=job.holds, first_run=True,
-                                                           destination=measured if measured is not None
-                                                           else _measured(pair), holds_content=True), left_view)
+                                                           destination=room_now, holds_content=True), left_view)
         moved = Alternative(Content.MOVE, pair.plan, pair.decision)
-        pair.alternatives, pair.withheld = (left, moved), next((_withheld(f) for f in protected), "")
-        chosen = moved if choose is Content.MOVE and not pair.withheld else left
+        deleted = Alternative(Content.DELETE, pair.plan,
+                              judge(pair.plan, holds=job.holds, first_run=True, destination=room_now,
+                                    holds_content=holds_content, frees=_frees(pair.storage, pair.plan)))
+        pair.alternatives, pair.withheld = (left, moved, deleted), next((_withheld(f) for f in protected), "")
+        chosen = next((a for a in (moved, deleted) if a.content is choose and not pair.withheld), left)
         pair.content, pair.plan, pair.decision, pair.sharing = chosen.content, chosen.plan, chosen.decision, \
             chosen.sharing
     if pair.decision.verdict is Verdict.STOP:
@@ -722,6 +778,45 @@ def protected_folders(job: Job, index: int, context: ValidationContext) -> Tuple
         if relative is not None:
             found.append(Contained(SYSTEM_FOLDER_CODE, relative, folder.words))
     return tuple(found)
+
+
+def _owners(contents: StoreContents) -> Dict[Tuple[str, str], str]:
+    """Every destination of the job file by its marker's (job, marker identity), with its
+    job's name: a folder whose marker names one of them is never taken over."""
+    return {(j.job_id, d.marker_id): j.name for j in contents.jobs for d in j.destinations}
+
+
+def _foreign(pair: PairAssessment, owners: Mapping[Tuple[str, str], str],
+             expected: Optional[Tuple[str, str]]) -> Tuple[Optional[Marker], str]:
+    """The marker another job left on the pair's folder, when this job's first run may
+    replace it, with ""; otherwise None and why not. It may when no destination of the job
+    file has that marker (``owners``) — its job removed, the destination removed from it, or
+    a job on another computer — and, for a confirmed run, when it is the one its preview
+    offered to replace (``expected``). ``StorageError`` from a remote that stopped
+    answering."""
+    try:
+        found = read_marker(pair.storage)
+    except MarkerError:
+        return None, "its marker cannot be read"
+    if found is None:
+        return None, "its marker is gone since it was read"
+    owner = owners.get((found.job_id, found.marker_id))
+    if owner is not None:
+        return None, f"the job \"{owner}\" in this job file has it as a destination; remove it from that job first"
+    if expected is not None and expected != (found.job_id, found.marker_id):
+        return None, "its marker changed since the preview"
+    return found, ""
+
+
+def _set_aside_taken_over(batch: VersionsBatch) -> None:
+    """Move the marker, the shared record and the job's definition of the job whose folder
+    this run takes over into the run's versions batch, so what is written for this job
+    replaces nothing. Its versions and its run, verification and repair records stay where
+    they are: its versions batches become this job's, for its version cleanup like its own."""
+    for name in (MARKER_FILE, SHARED_FILE, DEFINITION_FILE):
+        relative = f"{MANAGEMENT_DIR}\\{name}"
+        if batch.storage.exists(relative):
+            batch.move_in(relative)
 
 
 def _set_aside_lost_record(batch: VersionsBatch) -> None:
@@ -779,13 +874,16 @@ def _protection(protected: Sequence[Contained], source: TreeListing, own: Sequen
 def preview_job(store: ConfigStore, job_id: str, *, volume_source: VolumeSource, sync_roots: Sequence[SyncRoot],
                 destinations: Optional[Sequence[int]] = None, markers: Optional[Sequence[str]] = None,
                 progress: Optional[Callable[[PreviewProgress], None]] = None,
-                content: Content = Content.LEAVE) -> JobPreview:
+                content: Content = Content.LEAVE, take_over: bool = False) -> JobPreview:
     """What a run of the job would do now. Changes nothing but the job's ticket.
 
     ``destinations`` names the destinations to preview by number, ``markers`` by marker,
     either found in the job as this preview reads it; neither, every one switched on.
     ``content``: what each first run onto what the source does not hold does with it,
-    where both are offered; its ticket confirms that, and ``ticket_for`` the other.
+    where that is offered, else leaves it; its ticket confirms that, and ``ticket_for`` another.
+    ``take_over``: a previewed folder another job's marker names is planned as this job's
+    first run there, which its ticket confirms with that marker, unless a job in the job
+    file has it as a destination (``_foreign``); without it, such a folder cannot run.
     ``progress`` is told where the preview is; an exception it raises ends the preview
     before any ticket is written and reaches the caller unchanged."""
     report_progress = progress or (lambda p: None)
@@ -798,7 +896,8 @@ def preview_job(store: ConfigStore, job_id: str, *, volume_source: VolumeSource,
     remote = [d.remote for d in job.destinations if d.remote is not None]   # validation judges every destination
     remotes = reach(contents.preferences, store.path, remote) if remote else None
     try:
-        return _preview(store, job, indexes, volumes, sync_roots, contents, remotes, report_progress, content)
+        return _preview(store, job, indexes, volumes, sync_roots, contents, remotes, report_progress, content,
+                        take_over)
     finally:
         if remotes is not None:
             remotes.close()
@@ -806,7 +905,8 @@ def preview_job(store: ConfigStore, job_id: str, *, volume_source: VolumeSource,
 
 def _preview(store: ConfigStore, job: Job, indexes: Sequence[int], volumes: Sequence[VolumeInfo],
              sync_roots: Sequence[SyncRoot], contents: StoreContents, remotes: Optional[Reached],
-             report_progress: Callable[[PreviewProgress], None], content: Content) -> JobPreview:
+             report_progress: Callable[[PreviewProgress], None], content: Content,
+             take_over: bool = False) -> JobPreview:
     """``preview_job`` once its remote destinations, if any, are reached (``remotes``)."""
     layout = runtime_layout(store.path)
     context = _context(job, contents, volumes, sync_roots, store.path,
@@ -815,6 +915,7 @@ def _preview(store: ConfigStore, job: Job, indexes: Sequence[int], volumes: Sequ
     report_progress(PreviewProgress(Phase.LISTING))
     source = _assess_source(job, volumes, report, lambda n: report_progress(PreviewProgress(Phase.LISTING, 0, n)))
     history = read_records(layout, job.job_id)
+    owners = _owners(contents)
     previews = []
     for index in indexes:
         pair = _assess_pair(job, index, source, volumes, report, None,
@@ -822,7 +923,8 @@ def _preview(store: ConfigStore, job: Job, indexes: Sequence[int], volumes: Sequ
                             lambda n, i=index: report_progress(PreviewProgress(Phase.LISTING, i, n)),
                             versions=lambda j, _d, storage: plan_cleanup(storage, j.version_cleanup.keep_days),
                             examined=lambda n, _total, i=index: report_progress(PreviewProgress(Phase.PLANNING, i, n)),
-                            protected=protected_folders(job, index, context), choose=content, remotes=remotes)
+                            protected=protected_folders(job, index, context), choose=content, remotes=remotes,
+                            take_over=take_over, owners=owners)
         guess = None
         judged = pair.plan is not None and pair.decision is not None    # a remote may fail between the two
         if judged:
@@ -860,30 +962,33 @@ def _keeper(job: Job, index: int, report: ValidationReport, context: ValidationC
 def _confirmations(previews: Sequence[PairPreview], choices: Mapping[int, Content]) -> Dict[str, PairConfirmation]:
     """What a ticket confirms of each previewed pair that can run: its removals and, for a
     first run onto what the source does not hold, the choice — ``choices`` (destination
-    index -> choice) where it names one, else the preview's. RunError for moving where the
-    preview did not offer it."""
+    index -> choice) where it names one, else the preview's — and, for a folder taken over,
+    the marker its run replaces. RunError for moving or deleting where the preview did not
+    offer it."""
     found = {}
     for item in previews:
         pair = item.assessment
         plan, decision, content = pair.plan, pair.decision, pair.content
         wanted = choices.get(pair.index)
-        if wanted is Content.MOVE and pair.withheld and pair.content is not Content.MOVE:
-            raise RunError(f"destination {pair.index}: moving what it holds into versions is not offered: "
-                           f"{pair.withheld}")
+        if wanted is not None and wanted.whole and pair.withheld and pair.content is not wanted:
+            raise RunError(f"destination {pair.index}: {WHOLE_ANSWERS[wanted]} is not offered: {pair.withheld}")
         if wanted is not None and pair.alternatives and wanted is not pair.content:
             chosen = next(a for a in pair.alternatives if a.content is wanted)
             plan, decision, content = chosen.plan, chosen.decision, chosen.content
         if plan is not None and decision is not None and decision.verdict is not Verdict.STOP:
-            found[pair.destination.marker_id] = PairConfirmation(pair.first_run, plan.removal_keys(), content)
+            taken = pair.takeover
+            found[pair.destination.marker_id] = PairConfirmation(
+                pair.first_run, plan.removal_keys(), content,
+                (taken.job_id, taken.marker_id) if taken is not None else None)
     return found
 
 
 def ticket_for(store: ConfigStore, preview: JobPreview, choices: Mapping[int, Content]) -> Optional[Ticket]:
     """A ticket confirming ``preview`` with each first run onto what the source does not
     hold confirmed as ``choices`` names it (destination index -> choice; the preview's own
-    choice where none is named) — what the user chose after seeing both — saved in place of
-    the job's ticket; None when no pair can run. Raises RunError for moving where the
-    preview did not offer it."""
+    choice where none is named) — what the user chose after seeing every answer — saved in
+    place of the job's ticket; None when no pair can run. Raises RunError for moving or
+    deleting where the preview did not offer it."""
     confirmations = _confirmations(preview.pairs, choices)
     if not confirmations:
         return None
@@ -894,14 +999,16 @@ def ticket_for(store: ConfigStore, preview: JobPreview, choices: Mapping[int, Co
 
 # --- run -----------------------------------------------------------------------------
 
-def _counts_planned(plan: Optional[PairPlan]) -> Dict[str, int]:
+def _counts_planned(plan: Optional[PairPlan], deleting: bool = False) -> Dict[str, int]:
+    """``deleting``: the plan's removals are deleted permanently, as a first run's ticket confirmed."""
     counts = dict.fromkeys(PLANNED_KEYS, 0)
     if plan is None:
         return counts
     counts.update(new_files=len(plan.new), changed_files=len(plan.changed), files_to_copy=plan.files_to_copy,
                   bytes_to_copy=plan.bytes_to_copy, deleted_files=len(plan.deleted), renames=len(plan.renames),
                   unchanged=plan.unchanged, kept=len(plan.kept), temporaries=len(plan.temporaries),
-                  destination_files=plan.destination_files)
+                  destination_files=plan.destination_files,
+                  to_delete_permanently=len(plan.deleted) if deleting else 0)
     return counts
 
 
@@ -911,7 +1018,7 @@ def _counts_done(result: Optional[ApplyResult]) -> Dict[str, int]:
         counts.update(files_copied=result.files_copied, bytes_copied=result.bytes_copied,
                       moved_to_versions=result.moved_to_versions, renamed=result.renamed,
                       temporaries_removed=result.temporaries_removed, files_identical=result.files_identical,
-                      bytes_identical=result.bytes_identical)
+                      bytes_identical=result.bytes_identical, deleted_permanently=result.deleted_permanently)
     return counts
 
 
@@ -1009,11 +1116,13 @@ class _Run:
     def record(self, index: int, outcome: Outcome, *, reasons=(), detail="", started=None, plan=None, result=None,
                skipped=(), unbacked=(), errors=(), source_read: Optional[SourceRead] = None,
                destination_root: Optional[Path] = None, cleanup: Optional[CleanupReport] = None,
-               space: Optional[Tuple[int, int]] = None, encrypted: Optional[bool] = None) -> RunRecord:
+               space: Optional[Tuple[int, int]] = None, encrypted: Optional[bool] = None,
+               deleting: bool = False) -> RunRecord:
         """``skipped``: (path, why) of every file the run left out; ``unbacked``: the paths
         among them a later run could still back up; ``space``: (free, capacity) of the
         destination's drive when the pair ended; ``encrypted``: whether a remote the pair
-        reached encrypts, which the window reads here since it never asks a remote."""
+        reached encrypts, which the window reads here since it never asks a remote;
+        ``deleting``: the plan's removals were to be deleted permanently."""
         destination = self.job.destinations[index - 1]
         self.status.writing = None
         listed, total = capped(skipped)
@@ -1022,7 +1131,8 @@ class _Run:
         notes, self.notes = self.notes, []
         record = RunRecord(self.run_id, self.job.job_id, self.job.name, destination.marker_id, index, self.trigger,
                            started or utc_now(), utc_now(), outcome, tuple(reasons), detail,
-                           self.engine.version if self.engine else None, _counts_planned(plan), _counts_done(result),
+                           self.engine.version if self.engine else None, _counts_planned(plan, deleting),
+                           _counts_done(result),
                            _counts_left(plan, result), result.versions_batch if result else None, listed, total,
                            tuple((notes + list(errors))[:200]), plan.listing_seconds if plan else (0.0, 0.0),
                            result.transfer_seconds if result else 0.0, source_read, streaks,
@@ -1288,7 +1398,8 @@ class _Run:
         if held is not None and self.job.destinations[held - 1].remote is not None:
             self.remotes = reach(self.preferences, self.store.path,
                                  [self.job.destinations[i - 1].remote for i in self.indexes
-                                  if self.job.destinations[i - 1].remote is not None], engine=self.engine)
+                                  if self.job.destinations[i - 1].remote is not None], engine=self.engine,
+                                 asking=self.control.asking())
         context = _context(self.job, contents, volumes, sync_roots, self.store.path)
         report = validate_job(self.job, context, None)
         status.phase, status.listed = Phase.LISTING, 0
@@ -1335,18 +1446,21 @@ class _Run:
         try:
             if remote is not None and source.outcome is None:
                 if self.remotes is None:
-                    self.remotes = reach(self.preferences, self.store.path, [remote], engine=self.engine)
+                    self.remotes = reach(self.preferences, self.store.path, [remote], engine=self.engine,
+                                         asking=self.control.asking())
                 context = _context(self.job, contents, volumes, sync_roots, self.store.path,
                                    remote_setup=self.remotes.setup)
                 report = validate_job(self.job, context, None)
-            self._pair(index, source, volumes, report, confirmation, protected_folders(self.job, index, context))
+            self._pair(index, source, volumes, report, confirmation, protected_folders(self.job, index, context),
+                       _owners(contents))
         finally:
             if remote is not None and self.remotes is not None:
                 self.remotes.close()
                 self.remotes = None
 
     def _pair(self, index: int, source: _Source, volumes, report: ValidationReport,
-              confirmation: Optional[PairConfirmation], protected: Sequence[Contained]) -> None:
+              confirmation: Optional[PairConfirmation], protected: Sequence[Contained],
+              owners: Mapping[Tuple[str, str], str]) -> None:
         status = self.status
         destination = self.job.destinations[index - 1]
         started = utc_now()
@@ -1360,7 +1474,8 @@ class _Run:
 
         pair = _assess_pair(self.job, index, source, volumes, report, confirmation, phase, self._listed,
                             versions=self._clean_versions, examined=self._examined, room=self._room,
-                            first_backup=self.options.first_backup, protected=protected, remotes=self.remotes)
+                            first_backup=self.options.first_backup, protected=protected, remotes=self.remotes,
+                            owners=owners)
         status.examined, status.to_examine = 0, 0
         if pair.storage is not None:
             status.destination = f"destination {index} at {pair.storage.describe()}"
@@ -1382,6 +1497,11 @@ class _Run:
         storage = pair.storage
         try:
             batch = VersionsBatch(storage, datetime.now(timezone.utc))
+            if pair.takeover is not None:
+                self.say(f"destination {index}: its folder was the destination of another job "
+                         f"({pair.takeover.job_id[:8]}); this job takes it over, that job's marker, record and "
+                         "definition moved into versions")
+                _set_aside_taken_over(batch)
             if pair.rebuild:
                 self.say(f"destination {index}: its record of what to leave where it is was lost ({pair.rebuild}); "
                          "it is made again")
@@ -1398,10 +1518,15 @@ class _Run:
                         source_read=source.read, cleanup=pair.cleanup, space=self._space(pair),
                         encrypted=_encrypts(pair))
             return
+        delete = pair.content is Content.DELETE and decision.applies_removals
+        status.planned = _counts_planned(plan, delete)
+        if delete and plan.deleted:
+            self.say(f"destination {index}: deleting permanently the {counted(len(plan.deleted), 'file')} it held "
+                     "that the source does not, as confirmed")
         result = apply_pair(plan, decision, source_root=source.root, destination_root=storage,
                             batch=batch, engine=self.engine, control=self.control, pump=self.pump,
                             list_path=engine_list_path(self.layout, self.run_id),
-                            bandwidth_limit=self.options.bandwidth_limit)
+                            bandwidth_limit=self.options.bandwidth_limit, delete_removals=delete)
         status.phase = Phase.FINISHING
         skipped = source_skips + [(s.path, s.detail or s.reason.value) for s in plan.blocked] + result.skipped
         unbacked = source_unbacked + [path for path, _why in result.skipped]
@@ -1421,7 +1546,7 @@ class _Run:
         self.record(index, outcome, reasons=reasons, detail=detail, started=started, plan=plan, result=result,
                     skipped=skipped, unbacked=unbacked, errors=result.errors, source_read=source.read,
                     destination_root=storage, cleanup=pair.cleanup, space=self._space(pair),
-                    encrypted=_encrypts(pair))
+                    encrypted=_encrypts(pair), deleting=delete)
 
 
 def run_job(store: ConfigStore, job_id: str, options: RunOptions = RunOptions(), *, volume_source: VolumeSource,

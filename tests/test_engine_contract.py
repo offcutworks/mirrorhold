@@ -47,7 +47,8 @@ from support import TempDirTest, remove_temporary_folder, temporary_folder
 from mirrorhold.engine.rclone import (GRACEFUL_END_EXIT, PINNED_VERSION, Configuration, RemoteRoot, StopKind,
                                        Transfer, open_engine, pinned_engine_path, run_engine, source_file_unreadable,
                                        start_engine, uncarried)
-from mirrorhold.engine.remote import RemoteError, RemoteSession, RemoteUnanswered
+from mirrorhold.engine.remote import (ASK_ONCE_MORE, UNATTENDED_WAITS, Asking, RemoteError, RemoteSession,
+                                      RemoteUnanswered, unattended)
 
 ENGINE = pinned_engine_path()
 INSTALLED = ENGINE.is_file()
@@ -1492,8 +1493,9 @@ class RemoteFilesTest(RemoteTest):
 
 class UnansweredRequestTest(RemoteTest):
     """A request the session's engine gives no whole answer to: one that leaves the remote as
-    one asking would is asked once more, one that changes it is not, and each is told to the
-    session's note. The engine's silence is invented by failing the remote control's first
+    one asking would is asked again as the session's asking says — once more by default, or
+    after each of its waits until one gives up — one that changes it is not, and each is told
+    to the session's note. The engine's silence is invented by failing the remote control's first
     calls as a timed-out connection does; the requests that are let through reach the engine."""
 
     def setUp(self):
@@ -1575,6 +1577,89 @@ class UnansweredRequestTest(RemoteTest):
         self.assertIn("it is not asked again", self.notes[0])
         self.assertIsNotNone(self.session.stat(self.root, "a.txt"))
 
+    def asking(self, *waits, give_up=lambda: False):
+        """The session asking again after ``waits``, ended once ``give_up`` says so."""
+        return mock.patch.object(self.session, "_asking", Asking(waits, give_up))
+
+    def test_an_entry_is_asked_again_as_the_asking_says_until_it_is_answered(self):
+        with self.silent("operations/stat", 3) as call, self.noted(), self.asking(0.01, 0.01, 0.01, 0.01):
+            found = self.session.stat(self.root, "a.txt")
+        self.assertEqual(found.size, 3)
+        self.assertEqual([c.args[0] for c in call.call_args_list].count("operations/stat"), 4)
+        self.assertEqual(len(self.notes), 4, self.notes)
+        self.assertIn(f"operations/stat ({self.root.fs}, a.txt) got no whole answer after", self.notes[0])
+        self.assertIn("(the sync engine did not answer: timed out); it is asked again in 0.01 s (asking 2 of 5)",
+                      self.notes[0])
+        self.assertIn("got no whole answer when asked again, after", self.notes[1])
+        self.assertIn("it is asked again in 0.01 s (asking 3 of 5)", self.notes[1])
+        self.assertIn("(asking 4 of 5)", self.notes[2])
+        self.assertIn(f"operations/stat ({self.root.fs}, a.txt) was answered when asked again", self.notes[3])
+
+    def test_an_entry_unanswered_at_every_asking_is_the_remote_not_answering(self):
+        """And every later request of the session is then asked once more at once."""
+        with self.silent("operations/stat", 5) as call, self.noted(), self.asking(0.01, 0.01, 0.01):
+            with self.assertRaises(RemoteUnanswered) as raised:
+                self.session.stat(self.root, "a.txt")
+            self.assertEqual(self.session.stat(self.root, "a.txt").size, 3)
+        self.assertEqual(str(raised.exception), "the sync engine did not answer: timed out")
+        self.assertEqual([c.args[0] for c in call.call_args_list].count("operations/stat"), 6)
+        self.assertEqual(len(self.notes), 7, self.notes)
+        self.assertIn("got no whole answer when asked again either", self.notes[3])
+        self.assertEqual("remote session: the remote did not answer, so every later request of this session is "
+                         "asked once more at once", self.notes[4])
+        self.assertIn("; it is asked once more;", self.notes[5])
+        self.assertIn("was answered when asked again", self.notes[6])
+
+    def test_the_wait_before_asking_again_is_kept(self):
+        started = time.monotonic()
+        with self.silent("operations/stat", 1), self.noted(), self.asking(0.6):
+            self.assertEqual(self.session.stat(self.root, "a.txt").size, 3)
+        self.assertGreaterEqual(time.monotonic() - started, 0.6)
+        self.assertIn("it is asked again in 0.6 s (asking 2 of 2)", self.notes[0])
+
+    def test_giving_up_ends_the_waiting_and_the_request_is_not_asked_again(self):
+        deadline = time.monotonic() + 0.3
+        with self.silent("operations/stat", 1) as call, self.noted(), \
+                self.asking(30.0, give_up=lambda: time.monotonic() >= deadline):
+            with self.assertRaises(RemoteUnanswered):
+                self.session.stat(self.root, "a.txt")
+        self.assertLess(time.monotonic() - deadline, 5.0, "the 30 s wait was ended")
+        self.assertEqual([c.args[0] for c in call.call_args_list].count("operations/stat"), 1)
+        self.assertEqual(len(self.notes), 3, self.notes)
+        self.assertIn("it is asked again in 30 s (asking 2 of 2)", self.notes[0])
+        self.assertIn(f"operations/stat ({self.root.fs}, a.txt) is not asked again: the work it serves is being "
+                      "cancelled", self.notes[1])
+        self.assertIn("every later request of this session is asked once more at once", self.notes[2])
+
+    def test_a_request_unanswered_once_a_cancel_is_wanted_is_not_asked_again(self):
+        with self.silent("operations/stat", 1) as call, self.noted(), self.asking(30.0, give_up=lambda: True):
+            with self.assertRaises(RemoteUnanswered):
+                self.session.stat(self.root, "a.txt")
+        self.assertEqual([c.args[0] for c in call.call_args_list].count("operations/stat"), 1)
+        self.assertEqual(len(self.notes), 2, self.notes)
+        self.assertIn(f"operations/stat ({self.root.fs}, a.txt) got no whole answer after", self.notes[0])
+        self.assertIn("; it is not asked again, since the work it serves is being cancelled; the engine said "
+                      "meanwhile:", self.notes[0])
+        self.assertNotIn("asked again in", self.notes[0])
+
+    def test_a_space_to_report_is_asked_once_more_whatever_the_session_asking(self):
+        from mirrorhold.storage.remote import RemoteStorage
+        storage = RemoteStorage(self.session, self.root, self.session.features(self.root))
+        with self.silent("operations/about", 1), self.noted(), self.asking(30.0, 30.0):
+            started = time.monotonic()
+            storage.space()
+        self.assertLess(time.monotonic() - started, 25.0, "no unattended wait")
+        self.assertIn("; it is asked once more;", self.notes[0])
+        self.assertIn("was answered when asked again", self.notes[1])
+
+    def test_a_move_is_not_asked_again_whatever_the_asking(self):
+        with self.silent("operations/movefile", 1) as call, self.noted(), self.asking(0.01, 0.01):
+            with self.assertRaises(RemoteUnanswered):
+                self.session.move_file(self.root, "a.txt", "b.txt")
+        self.assertEqual([c.args[0] for c in call.call_args_list].count("operations/movefile"), 1)
+        self.assertEqual(len(self.notes), 1, self.notes)
+        self.assertIn("it is not asked again", self.notes[0])
+
     def test_a_files_content_unanswered_once_is_served_when_asked_again(self):
         request, left = self.session._control.request, [1]
 
@@ -1589,6 +1674,29 @@ class UnansweredRequestTest(RemoteTest):
         self.assertEqual(len(self.notes), 2, self.notes)
         self.assertIn(f"read ({self.root.joined('a.txt').fs}) got no whole answer", self.notes[0])
         self.assertIn("was answered when asked again", self.notes[1])
+
+
+class AskingTest(unittest.TestCase):
+    """How a session asks again, without the engine: its waits and the note's words."""
+
+    def test_an_asking_needs_a_wait_and_none_negative(self):
+        for waits in ((), (1.0, -1.0)):
+            with self.subTest(waits=waits), self.assertRaises(ValueError):
+                Asking(waits)
+
+    def test_a_lookup_is_asked_once_more_at_once(self):
+        self.assertEqual(ASK_ONCE_MORE.waits, (0.0,))
+        self.assertEqual(ASK_ONCE_MORE.plan(1), "it is asked once more")
+        self.assertFalse(ASK_ONCE_MORE.give_up())
+        self.assertEqual(Asking((0.0, 0.0)).plan(1), "it is asked again at once (asking 2 of 3)")
+
+    def test_an_unattended_activity_waits_longer_and_longer_and_gives_up_as_told(self):
+        asking = unattended(lambda: True)
+        self.assertEqual(asking.waits, UNATTENDED_WAITS)
+        self.assertEqual(UNATTENDED_WAITS, (30.0, 60.0, 120.0, 240.0))
+        self.assertEqual(asking.plan(1), "it is asked again in 30 s (asking 2 of 5)")
+        self.assertEqual(asking.plan(4), "it is asked again in 240 s (asking 5 of 5)")
+        self.assertTrue(asking.give_up())
 
 
 class RemoteTransferTest(RemoteTest):

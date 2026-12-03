@@ -17,8 +17,9 @@ run, or as its marker, its record of what to leave or its changed files' leading
 read, told from a file it will not serve while it answers; a run and a preview of a remote
 whose space cannot be asked; the engine's leftovers; the version cleanup and what a service may keep of it; what
 reappeared after a move into versions; a shared destination; a scheduled run; an upload
-outlasting the bound on an engine making no progress; and that no file the runs write
-holds a secret of the configuration. Without the engine: which
+outlasting the bound on an engine making no progress; a run asking a request left
+unanswered again as an unattended activity does, its waiting ended by a cancel, and a
+preview once more; and that no file the runs write holds a secret of the configuration. Without the engine: which
 destinations an arrival runs, the gate on a destination whose free space is unknown, what a
 record says the service may keep, and the run's notice for a remote."""
 import io
@@ -45,7 +46,7 @@ from mirrorhold.cli import EXIT_OK, main
 from mirrorhold.endpoints.endpoint import RemoteEndpoint
 from mirrorhold.endpoints.volumes import FixedVolumeSource
 from mirrorhold.engine.rclone import Configuration, RemoteRoot, open_engine, run_engine
-from mirrorhold.engine.remote import RemoteEntry, RemoteSession
+from mirrorhold.engine.remote import ASK_ONCE_MORE, UNATTENDED_WAITS, RemoteEntry, RemoteSession
 from mirrorhold.jobs.model import (HoldThresholds, Notifications, Preferences, RemoteSettings, Triggers, Unlock,
                                    VersionCleanup, new_job)
 from mirrorhold.jobs.store import ConfigStore, StoreContents
@@ -59,11 +60,14 @@ from mirrorhold.maintenance.cleanup import CleanupReport, ExpiredBatch
 from mirrorhold.records.record import (DONE_KEYS, LEFT_KEYS, PLANNED_KEYS, RECORD_SCHEMA, Outcome, RunRecord,
                                        VersionsCleaned, read_records, write_record)
 from mirrorhold.records.admission import CONFIGURATION, Claim, WaitedFor
-from mirrorhold.records.status import LiveStatus, Phase, StatusBoard, observe_runs
+from mirrorhold.records.status import CancelMode, LiveStatus, Phase, StatusBoard, observe_runs
+from mirrorhold.remotes.reach import reach
 from mirrorhold.run import apply
+from mirrorhold.run.control import RunControl
 from mirrorhold.run.gate import Space, Stop, Verdict, judge
 from mirrorhold.endpoints.shared import SHARED_RELATIVE
-from mirrorhold.run.runner import RunOptions, _remote_space, preview_job, run_job
+from mirrorhold.run.confirmation import Content
+from mirrorhold.run.runner import RunOptions, _remote_space, preview_job, run_job, ticket_for
 from mirrorhold.storage.destination import StorageError
 from mirrorhold.storage.remote import RemoteStorage
 
@@ -92,6 +96,18 @@ def unanswered_at(relative: str, original):
             raise StorageError("the sync engine did not answer: invented")
         return original(storage, at, *args, **options)
     return call
+
+
+def spied_reach(target: str):
+    """A patch of ``reach`` where ``target`` names it, and the list of the ``asking`` each
+    session it opens was given, ``ASK_ONCE_MORE`` where none was."""
+    seen = []
+
+    def spy(*args, **options):
+        seen.append(options.get("asking", ASK_ONCE_MORE))
+        return reach(*args, **options)
+
+    return mock.patch(target, spy), seen
 
 
 @needs_engine
@@ -177,6 +193,29 @@ class RemoteRunCase(unittest.TestCase):
         record = self.only(self.run_now(job, first_backup=True))
         self.assertEqual(record.outcome, Outcome.COMPLETED, record)
         return record
+
+    def assert_unattended(self, asking):
+        """``asking`` is an unattended activity's: its waits, and its waiting ended once the
+        activity's control holds a cancel."""
+        self.assertEqual(asking.waits, UNATTENDED_WAITS)
+        self.assertFalse(asking.give_up())
+        with mock.patch.object(RunControl, "cancel", new_callable=mock.PropertyMock,
+                               return_value=CancelMode.GRACEFUL):
+            self.assertTrue(asking.give_up())
+
+
+class AskingAgainTest(RemoteRunCase):
+    def test_a_run_asks_again_unattended_and_a_preview_once_more(self):
+        job, _ = self.job_onto("local", "Wask")
+        write(self.vol_s / "Wask", "a.txt", "a")
+        patched, seen = spied_reach("mirrorhold.run.runner.reach")
+        with patched:
+            self.assertEqual(self.only(self.run_now(job, first_backup=True)).outcome, Outcome.COMPLETED)
+            self.assertEqual(len(seen), 1, seen)
+            self.assert_unattended(seen[0])
+            self.preview(job)
+        self.assertEqual(len(seen), 2, seen)
+        self.assertEqual(seen[1], ASK_ONCE_MORE)
 
 
 class FirstAndNextRunTest(RemoteRunCase):
@@ -668,6 +707,32 @@ class CleanupTest(RemoteRunCase):
                 self.assertEqual(code, EXIT_OK)
 
 
+class DeleteTest(RemoteRunCase):
+    def test_a_first_run_confirmed_to_delete_deletes_on_the_remote(self):
+        """A first run into a remote folder holding what the source does not, confirmed to
+        delete that, deletes it on the service before the copy, nothing moving into versions;
+        a service that may keep what is deleted frees nothing the gate counts (MEASURED: S3
+        reports a trash it empties, a local remote none)."""
+        stray = {"stray.txt": b"not in the source", "Old\\deep\\b.bin": b"a folder the source does not hold"}
+        for backend, trash in (("local", False), ("s3", True)):
+            with self.subTest(backend=backend):
+                job, root = self.job_onto(backend, f"X{backend}")
+                write(self.vol_s / job.name, "a.txt", "a")
+                for relative, data in stray.items():
+                    self.session.write(root, relative, data)
+                preview = self.preview(job)
+                pair = preview.pairs[0].assessment
+                self.assertEqual([a.content for a in pair.alternatives], [Content.LEAVE, Content.MOVE, Content.DELETE])
+                self.assertEqual(pair.alternatives[2].decision.freed, 0 if trash else sum(map(len, stray.values())))
+                ticket = ticket_for(self.store, preview, {1: Content.DELETE})
+                record = self.only(self.run_now(job, ticket_id=ticket.ticket_id))
+                self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+                self.assertEqual((record.done["deleted_permanently"], record.done["moved_to_versions"]), (2, 0))
+                self.assertEqual(self.files(root), {"a.txt": 1})
+                self.assertIsNone(record.versions_batch)
+                self.assertTrue(self.managed(root, "marker.json"))
+
+
 class UnattendedTest(RemoteRunCase):
     def test_a_scheduled_run_backs_up_onto_the_remote(self):
         job, root = self.job_onto("webdav", triggers=Triggers(schedule="daily 03:00"))
@@ -768,6 +833,7 @@ class WithoutEngineTest(unittest.TestCase):
         for wrong in ("yes", None):
             with self.assertRaises(ContractError):
                 RunRecord.from_document({**doc, "versions_cleaned": {**doc["versions_cleaned"], "trash": wrong}})
+        del doc["planned"]["to_delete_permanently"], doc["done"]["deleted_permanently"]     # schema 7's
         del doc["encrypted"]                                            # schema 6's
         doc["schema_version"] = 5
         self.assertTrue(RunRecord.from_document(doc).versions_cleaned.trash)

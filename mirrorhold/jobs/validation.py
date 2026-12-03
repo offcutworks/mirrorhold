@@ -32,6 +32,8 @@ Refused:
 Warned:
   fat32-timestamps                 FAT32 keeps two-second, zone-less times
   source-exceeds-free-space        the source is larger than the destination's free space
+  exclusion-full-path              an exclusion names a full path of this computer, which matches nothing:
+                                   patterns are matched against paths relative to the source
 Noticed:
   destination-in-cloud-copy        inside a folder of this computer a cloud client keeps a copy of in its
                                    cloud (the folder itself included): it may put back what a run moves
@@ -109,10 +111,12 @@ from ..endpoints.system import SystemFolder, system_folder_endpoints, system_fol
 from ..endpoints.volumes import FAT_MAX_FILE_BYTES, POOL_FOLDER, Backing, VolumeInfo
 from ..remotes.facts import Reach, RemoteSetup, SetupState, floor_problem
 from ..wording import agreeing, counted
+from .exclusions import is_full_path
 from .model import Job
 from .survey import SourceSurvey
 
 SOURCE_NOT_A_FOLDER = "source-not-a-folder"
+EXCLUSION_FULL_PATH = "exclusion-full-path"
 DESTINATION_NOT_A_FOLDER = "destination-not-a-folder"
 DESTINATION_IS_SYSTEM_FOLDER = "destination-is-system-folder"
 DESTINATION_IN_CLOUD_COPY = "destination-in-cloud-copy"
@@ -305,6 +309,12 @@ def validate_job(job: Job, context: ValidationContext, survey: Optional[SourceSu
     source = job.source.endpoint
     destinations = [(f"destination {i + 1}", d.endpoint) for i, d in enumerate(job.destinations)]
     others = [j for j in context.other_jobs if j.job_id != job.job_id]
+
+    for pattern in job.source.exclusions:
+        if is_full_path(pattern):
+            add(Severity.WARNING, EXCLUSION_FULL_PATH, "source",
+                f"the exclusion {pattern.strip()} is a full path, which matches nothing: write it relative to the "
+                "source folder, as \\Projects\\old")
 
     # --- endpoint relations: need no volume ---------------------------------------
     for subject, dest in destinations:

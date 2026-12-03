@@ -24,7 +24,7 @@
     unlock [--seal FILE]            print the remembered password: what the engine runs as
                                     the configuration's password command (--seal: another
                                     sealed file, a password on trial before it is remembered)
-    preview JOB [--dest N ... | --marker ID ...] [--move]
+    preview JOB [--dest N ... | --marker ID ...] [--move | --delete] [--take-over]
                                     what a run would do now, its estimate, and a ticket to confirm it
     run JOB [--dest N ... | --marker ID ...] [--confirm TICKET | --first-backup] [--unattended]
                                     the destinations named, whatever their switches, or every
@@ -81,10 +81,17 @@ applies only while the folder holds nothing when the run lists it; a first run o
 folder that holds something, and removals the safety gate holds, are confirmed by ``run
 --confirm`` with the ticket the latest ``preview`` printed. What such a folder already
 holds and the source does not is left where it is, by that run and every later one,
-unless ``preview --move`` planned moving it into versions instead (not offered where it
-holds a synchronised folder, another job's source or a folder Windows or this tool
-needs). A shared destination whose record of what to leave was lost is confirmed the same
-way, leaving what is there its only answer, and its run makes the record again. An
+unless ``preview --move`` planned moving it into versions instead, or ``preview --delete``
+deleting it permanently before anything is copied, which frees its space and cannot be
+undone (neither offered where it holds a synchronised folder, another job's source or a
+folder Windows or this tool needs). A shared destination whose record of what to leave was
+lost is confirmed the same way, leaving what is there its only answer, and its run makes
+the record again. A folder
+whose marker names another job stops every run untouched; ``preview --take-over`` plans it
+as this job's first run there, which ``run --confirm`` then makes, unless a job in the job
+file has that folder as a destination: its job was removed, the destination removed from
+it, or the job is another computer's. That job's versions and records stay, its versions
+this job's from then on. An
 ``--unattended`` run prints nothing and confirms nothing. A new job runs only
 when it is started; ``when`` switches its automatic runs on, which take effect once a copy
 is installed (a portable release: set up).
@@ -148,7 +155,7 @@ from .notifications.toast import Notifier, default_notifier
 from .planning.plan import PairPlan
 from .planning.sharing import Sharing
 from .records import diagnostics
-from .records.record import FIRST_RUN_REASON, Outcome, read_records
+from .records.record import FIRST_RUN_REASON, MARKER_MISMATCH, Outcome, read_records
 from .records.admission import WaitedFor, line_words, starting
 from .records.status import (ANY_KIND, KIND_REPAIR, KIND_VERIFICATION, UNREADABLE, CancelMode, NoSuchRun, Phase,
                              find_run, is_repair, is_verification, line_order, observe_runs, request, run_next)
@@ -160,7 +167,7 @@ from .remotes.reach import (PasswordRefused, RemoteSetupError, gather, has_a_pas
 from .storage.destination import StorageError
 from .storage.remote import RemoteStorage
 from .run.confirmation import Content
-from .run.gate import Verdict
+from .run.gate import Stop, Verdict
 from .run.put_back import PutBack
 from .run.runner import JobPreview, PairAssessment, RunError, RunOptions, preview_job, run_job
 from .wording import agreeing, counted
@@ -255,7 +262,10 @@ def _parser() -> argparse.ArgumentParser:
     preview = sub.add_parser("preview")
     preview.add_argument("job")
     _destination_options(preview, many=True)
-    preview.add_argument("--move", action="store_true")
+    answer = preview.add_mutually_exclusive_group()
+    answer.add_argument("--move", action="store_true")
+    answer.add_argument("--delete", action="store_true")
+    preview.add_argument("--take-over", action="store_true")
     run = sub.add_parser("run")
     run.add_argument("job")
     _destination_options(run, many=True)
@@ -729,10 +739,24 @@ def _say_content(s: _Session, pair: PairAssessment) -> None:
     if pair.content is Content.MOVE:
         s.say(f"{head} moved into versions")
         return
+    if pair.content is Content.DELETE:
+        kept = ("; the service may keep deleted files (a trash or older versions) and count them against its space "
+                "until it removes them" if pair.storage.may_keep_deleted else "")
+        s.say(f"{head} deleted permanently before anything is copied - it cannot be recovered, by this tool or "
+              f"from versions{kept}")
+        return
     if pair.withheld:
         s.say(f"{head} left where it is - moving it is not offered here: {pair.withheld}")
+        s.say("    deleting it permanently is not offered either")
     else:
         s.say(f"{head} left where it is (preview with --move to move it into versions)")
+        s.say("    or preview with --delete to delete it permanently before anything is copied, which frees its space "
+              "and cannot be undone")
+        deleting = next(a.decision for a in pair.alternatives if a.content is Content.DELETE)
+        if pair.decision.stop is Stop.INSUFFICIENT_SPACE and deleting.freed:
+            enough = ("enough for this run" if deleting.verdict is not Verdict.STOP
+                      else "not enough for this run")
+            s.say(f"    deleting it permanently would free {counted(deleting.freed, 'byte')}, {enough}")
     _say_left(s, pair.sharing)
 
 
@@ -771,6 +795,9 @@ def _say_preview(s: _Session, preview: JobPreview) -> bool:
                  else f" at {pair.storage.describe()}" if pair.storage is not None else "")
         if pair.plan is None or pair.decision is None:      # not judged: a remote may fail after planning
             s.say(f"destination {pair.index}{where}: {pair.outcome.value} ({', '.join(pair.reasons)}) - {pair.detail}")
+            if MARKER_MISMATCH in pair.reasons and not pair.take_over_refused:
+                s.say(f"    to take this folder over for this job: mirrorhold preview {preview.job.job_id[:8]} "
+                      f"--dest {pair.index} --take-over")
             if pair.destination.remote is not None:     # what its service can read is said in every preview
                 for notice in item.notices:
                     s.say(f"    notice: {notice}")
@@ -779,7 +806,8 @@ def _say_preview(s: _Session, preview: JobPreview) -> bool:
         whole = next((a.plan for a in pair.alternatives if a.content is Content.MOVE), plan)
         if pair.rebuild:
             state = (f"its record of what to leave where it is was lost ({pair.rebuild}); planned as a first run "
-                     f"that leaves what is there - moving it into versions is not offered: {pair.withheld}")
+                     f"that leaves what is there - moving it into versions or deleting it is not offered: "
+                     f"{pair.withheld}")
         elif pair.marker is MarkerState.MATCH:
             state = "marker matches"
         elif decision.adoption and whole.destination_files:
@@ -788,6 +816,10 @@ def _say_preview(s: _Session, preview: JobPreview) -> bool:
             state = "first run, adopting a destination that holds no file but already holds folders or links"
         else:
             state = "first run onto an empty destination"
+        if pair.takeover is not None:
+            state = (f"taking over a folder that was the destination of another job ({pair.takeover.job_id[:8]}), "
+                     f"not in this job file; its versions and records stay and its versions become this job's, its "
+                     f"marker, record and definition moved into versions - {state}")
         s.say(f"destination {pair.index}{where}: {state}")
         for notice in item.notices:
             s.say(f"    notice: {notice}")
@@ -814,7 +846,10 @@ def _say_preview(s: _Session, preview: JobPreview) -> bool:
         s.say(f"    to copy: {len(plan.new)} new, {len(plan.changed)} changed, {counted(plan.bytes_to_copy, 'byte')}")
         gone = "not in the source" if pair.first_run else "deleted at the source"
         again = f" ({len(back)} of them reappeared)" if back else ""
-        s.say(f"    into versions: {len(plan.deleted)} {gone}{again}, {len(plan.changed)} overwritten")
+        if pair.content is Content.DELETE:
+            s.say(f"    deleted permanently: {len(plan.deleted)} {gone}; into versions: {len(plan.changed)} overwritten")
+        else:
+            s.say(f"    into versions: {len(plan.deleted)} {gone}{again}, {len(plan.changed)} overwritten")
         s.say(f"    renamed: {len(plan.renames)}; unchanged: {plan.unchanged}; engine leftovers to remove: "
               f"{len(plan.temporaries)}")
         if plan.kept:
@@ -842,7 +877,8 @@ def _cmd_preview(s: _Session) -> int:
     job = s.find(contents, s.args.job)
     preview = preview_job(s.store, job.job_id, volume_source=s.volume_source(), sync_roots=s.sync_roots(),
                           destinations=s.args.dest, markers=s.markers(job, s.args.marker),
-                          content=Content.MOVE if s.args.move else Content.LEAVE)
+                          content=(Content.MOVE if s.args.move else Content.DELETE if s.args.delete
+                                   else Content.LEAVE), take_over=s.args.take_over)
     needs = _say_preview(s, preview)
     if preview.ticket is not None:
         s.say(f"ticket {preview.ticket.ticket_id}")
@@ -1073,7 +1109,9 @@ def _cmd_status(s: _Session) -> int:
         s.say(f"    {st.get('destination')}: {st.get('phase')}{examined}{flags}; copied {done.get('files_copied', 0)} "
               f"of {counted(planned.get('files_to_copy', 0), 'file')}, {done.get('bytes_copied', 0)} of "
               f"{counted(planned.get('bytes_to_copy', 0), 'byte')}{identical}; {done.get('moved_to_versions', 0)} into "
-              f"versions, {done.get('renamed', 0)} renamed; {st.get('rate', 0) / (1024 * 1024):.1f} MiB/s"
+              f"versions, " + (f"{done['deleted_permanently']} deleted permanently, " if done.get("deleted_permanently")
+                               else "")
+              + f"{done.get('renamed', 0)} renamed; {st.get('rate', 0) / (1024 * 1024):.1f} MiB/s"
               + (f", about {eta:.0f} s left" if eta is not None else ""))
         for name, size, got in st.get("in_flight") or []:
             s.say(f"    in flight: {name} ({got} of {counted(size, 'byte')})")

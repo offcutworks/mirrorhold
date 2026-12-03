@@ -45,7 +45,9 @@ it changes, since Tk reports only the size the window has now.
 The window never applies a run: *Run now* and a confirmed preview start a core process
 of their own (``session.start_run``) — of a job selected whole, or of the destinations
 selected alone (``groups_model.Selection.chosen``), which *Preview...* and *Review and
-confirm...* on a destination preview and run alone too — as *Verify...* starts a full
+confirm...* on a destination preview and run alone too; on a destination stopped at
+another job's marker *Review and confirm...* previews taking its folder over
+(``jobs_model.DestinationRow.take_over``) — as *Verify...* starts a full
 verification of each destination the selection reaches (``session.start_verification``;
 one through the Verify dialog, several after one question, ``groups_model.verify_several``)
 and *Replace backup copies...* — in the right-click menu of a destination whose latest
@@ -525,7 +527,8 @@ class MainWindow:
         set_enabled(self.buttons["run"], writable and bool(selection.startable))
         set_enabled(self.buttons["open"], destination is not None and destination.can_open)
         set_enabled(self.buttons["versions"], destination is not None and destination.can_open)
-        set_enabled(self.buttons["review"], writable and destination is not None and destination.needs_review
+        set_enabled(self.buttons["review"], writable and destination is not None
+                    and (destination.needs_review or destination.take_over)
                     and not (job is not None and job.running))
         set_enabled(self.buttons["unbacked"], destination is not None and destination.has_unbacked)
         set_enabled(self.buttons["verify"], writable and bool(selection.verifiable))
@@ -569,7 +572,7 @@ class MainWindow:
 
     def _double_click(self):
         job, destination = self.selected()
-        if destination is not None and destination.needs_review:
+        if destination is not None and (destination.needs_review or destination.take_over):
             self.review()
         elif job is not None and destination is None and self.session.writable:
             self.edit_job()
@@ -940,9 +943,11 @@ class MainWindow:
         elif state == "zoomed":
             self._maximised = True
 
-    def preview(self, job_id: Optional[str] = None, destinations: Optional[Sequence[str]] = None):
+    def preview(self, job_id: Optional[str] = None, destinations: Optional[Sequence[str]] = None, *,
+                take_over: bool = False):
         """Preview ``job_id`` for ``destinations`` (markers; every one for None); with no job
-        named, the selected job, for the selected destination alone when one is selected."""
+        named, the selected job, for the selected destination alone when one is selected.
+        ``take_over``: plan a folder another job's marker names as this job's first run."""
         if job_id is None:
             job_row, destination = self.selected()
             if job_row is None:
@@ -950,11 +955,12 @@ class MainWindow:
             job_id = job_row.job_id
             destinations = (destination.marker_id,) if destination is not None else None
         PreviewWindow(self.root, self.session, job_id, destinations=destinations, volumes=self.latest_volumes,
-                      on_started=self._run_started)
+                      on_started=self._run_started, take_over=take_over)
 
     def review(self):
         """Review the selected destination's run: the one question before its first backup,
-        or its preview; what either starts runs that destination alone."""
+        or its preview — one taking its folder over, when it stopped at another job's
+        marker; what either starts runs that destination alone."""
         job_row, destination = self.selected()
         if job_row is None:
             return
@@ -962,7 +968,7 @@ class MainWindow:
         if destination is not None and destination.first_backup:
             self._start_first_backups(job_row, destinations)
         else:
-            self.preview(job_row.job_id, destinations)
+            self.preview(job_row.job_id, destinations, take_over=destination is not None and destination.take_over)
 
     def run_now(self):
         """Start what the selection names (``Selection.chosen``): one job — whole, or for

@@ -176,6 +176,8 @@ class RecordSchemaTest(unittest.TestCase):
         older = {key: value for key, value in doc.items() if key != "encrypted"}
         with self.assertRaises(ContractError):
             RunRecord.from_document(older)                                  # the current schema says it
+        older.update(planned={k: v for k, v in doc["planned"].items() if k != "to_delete_permanently"},
+                     done={k: v for k, v in doc["done"].items() if k != "deleted_permanently"})   # schema 7's
         read = RunRecord.from_document({**older, "schema_version": 5})
         self.assertEqual((read.encrypted, read.versions_cleaned.trash), (None, True))
         before = {**older, "schema_version": 4,

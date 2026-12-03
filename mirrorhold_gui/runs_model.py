@@ -224,6 +224,7 @@ def _phase_words(status: dict) -> str:
     return {Phase.SNAPSHOT.value: "taking a snapshot of the source", Phase.PLANNING.value: "planning",
             Phase.CLEANING.value: "removing old versions",
             Phase.RENAMING.value: "renaming", Phase.MOVING.value: "moving into versions",
+            Phase.DELETING.value: "deleting permanently what the source does not hold",
             Phase.COPYING.value: "copying", Phase.FINISHING.value: "finishing",
             Phase.RELEASING.value: "removing the snapshot"}.get(phase, str(phase or ""))
 

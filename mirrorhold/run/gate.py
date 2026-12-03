@@ -7,7 +7,10 @@ deletion limit counts no overwrites and stops part-way, so it is no gate):
    would fail on every run. Stops the pair.
 2. **Space** — the bytes the run will copy fit the destination's free space with a
    margin, less what other runs in progress still have to write on that drive.
-   Removals free nothing: they move into versions on the same volume. Stops the pair.
+   Removals moved into versions free nothing: they stay on the same volume. A first run
+   confirmed to delete permanently what the destination holds and the source does not
+   frees those files' bytes before anything is copied (``frees``), and they count as free.
+   Stops the pair.
    A destination that reports no free space — a remote whose service reports none — is
    not judged on it: a copy that does not fit there fails file by file, recorded.
 3. **First run** — a pair's first run (its destination has no marker yet) waits whole
@@ -103,6 +106,7 @@ class GateDecision:
     bytes_needed: int = 0
     free_bytes: Optional[int] = 0   # None: the destination reports none, and its space was not judged
     share: Optional[float] = None   # the job's share hold, in per cent; None while it is off
+    freed: int = 0                  # bytes a first run's permanent deletion frees, counted as free
 
     @property
     def applies_removals(self) -> bool:
@@ -158,18 +162,22 @@ def space_needed(bytes_to_copy: int, files_to_copy: int) -> int:
 
 def judge(plan: PairPlan, *, holds: HoldThresholds, first_run: bool, destination: Union[VolumeInfo, Space],
           confirmed: Optional[FrozenSet[str]] = None, reserved: int = 0, first_backup: bool = False,
-          holds_content: Optional[bool] = None) -> GateDecision:
+          holds_content: Optional[bool] = None, frees: int = 0) -> GateDecision:
     """``destination``: the destination's volume, or a remote's ``Space``;
     ``confirmed``: the removal keys a ticket confirmed for this pair, or None without a ticket;
     ``reserved``: the bytes, margin included, other runs in progress still have to write on
     the destination's drive, counted as used; ``first_backup``: the user's go-ahead for a
     first run onto a destination that holds nothing, which confirms it only while it does;
     ``holds_content``: whether the destination holds anything, when the plan covers only
-    the job's part of it."""
+    the job's part of it; ``frees``: the bytes a first run confirmed to delete permanently
+    what the source does not hold frees before it copies, counted as free where its run
+    would apply its removals."""
     adoption = first_run and (not plan.destination_empty if holds_content is None else holds_content)
     if first_run and confirmed is None and first_backup and not adoption:
         confirmed = frozenset()
-    common = dict(first_run=first_run, adoption=adoption, free_bytes=destination.free_bytes, share=holds.share)
+    frees = frees if first_run else 0
+    common = dict(first_run=first_run, adoption=adoption, free_bytes=destination.free_bytes, share=holds.share,
+                  freed=frees)
 
     if destination.is_fat and plan.largest_copy > FAT_MAX_FILE_BYTES:
         return GateDecision(Verdict.STOP, stop=Stop.FAT32_LARGE_FILE,
@@ -204,12 +212,14 @@ def judge(plan: PairPlan, *, holds: HoldThresholds, first_run: bool, destination
     else:
         verdict = Verdict.PROCEED
         needed = space_needed(plan.bytes_to_copy, plan.files_to_copy)
-    if destination.free_bytes is not None and needed > destination.free_bytes - reserved:
+    if destination.free_bytes is not None and needed > destination.free_bytes - reserved + frees:
         others = (f", {counted(reserved, 'byte')} of them still to be written by other runs in progress"
                   if reserved else "")
+        deleting = (f", and deleting what the source does not hold frees {counted(frees, 'byte')}" if frees else "")
         return GateDecision(Verdict.STOP, stop=Stop.INSUFFICIENT_SPACE,
                             detail=f"the run needs {counted(needed, 'byte')} with its margin and the destination has "
-                                   f"{counted(destination.free_bytes, 'byte')} free{others}", removals=len(judged),
+                                   f"{counted(destination.free_bytes, 'byte')} free{others}{deleting}",
+                            removals=len(judged),
                             confirmed_removals=len(granted), threshold=threshold, bytes_needed=needed, **common)
     return GateDecision(verdict, holds=tuple(reasons), removals=len(judged), confirmed_removals=len(granted),
                         threshold=threshold, bytes_needed=needed, **common)

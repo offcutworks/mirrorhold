@@ -2,9 +2,10 @@
 
 Every removal or replacement a run or a repair makes on a destination is a move into its
 versions batch, ``.mirrorhold/versions/<UTC start>/``, named by when that pair began to be
-applied or the repair its copies (``run.apply.VersionsBatch``). A job may opt in to deleting
-batches older than N days. That deletion is the only permanent one the tool performs,
-so it is fenced on every side:
+applied or the repair its copies (``run.apply.VersionsBatch``) — save a first run the user
+confirmed in a preview to delete permanently what its folder held and the source does not
+(``run.apply``). A job may opt in to deleting batches older than N days. That deletion is
+the only permanent one the tool performs by itself, so it is fenced on every side:
 
 - only in a destination whose marker names this job and this destination, read again
   immediately before anything is deleted;

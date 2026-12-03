@@ -35,7 +35,8 @@ from pathlib import Path
 from typing import BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ..engine.rclone import Configuration, CryptCheck, EngineError, RemoteRoot
-from ..engine.remote import RemoteEntry, RemoteError, RemoteFeatures, RemoteSession, RemoteUnanswered, unreachable
+from ..engine.remote import (ASK_ONCE_MORE, RemoteEntry, RemoteError, RemoteFeatures, RemoteSession, RemoteUnanswered,
+                             unreachable)
 from ..jobs.exclusions import EntryFilter
 from ..planning.listing import (Entry, ListingError, ListingProgress, Occupancy, Scope, Side, SkipReason, Skipped,
                                 TreeListing, path_key)
@@ -98,9 +99,10 @@ class RemoteStorage(DestinationStorage):
 
     def space(self) -> Optional[Tuple[int, int]]:
         """(free, total) where the service reports both; None where it reports either not, or
-        cannot answer now."""
+        cannot answer now — asked once more at once whatever the session's asking, since a
+        figure to report is not worth an unattended activity's wait."""
         try:
-            found = self.session.space(self.root)
+            found = self.session.space(self.root, asking=ASK_ONCE_MORE)
         except RemoteError:
             return None
         if found is None or found.free is None or found.total is None:

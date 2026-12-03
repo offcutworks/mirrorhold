@@ -23,19 +23,27 @@ whoever holds them reaches every remote of the configuration, and only this proc
 The session's process sits in a job object, so it ends with the process that started it.
 
 A request the engine gives no whole answer to — none within ``CALL_TIMEOUT``, or one broken
-off — is asked once more where asking again leaves the remote as one asking would: a
-listing, a file's entry, the remote's features or space, a file's content, a folder made, a
-fingerprint job's state. Only a second request left unanswered raises ``RemoteUnanswered``.
-A request that changes the remote otherwise — a move, a write, a deletion — is never asked
-again, since the first may still be running in the engine; nor is the opening of the
-configuration, whose unlock a second request would only wait on again, nor the start of a
-fingerprint job, nor anything once the engine has ended. Seen on a OneDrive remote on the
-development machine: a request after an hour's copy went unanswered for two minutes, and the
-space asked right after it was answered. Every request left unanswered is told to the
-session's ``note`` (the diagnostic log): what was asked, how long it waited, what the engine
-said meanwhile, and how asking again went — so a log tells one request held up from a service
-that holds up every request. A pause or a cancel that waits on such a request waits on both
-askings, up to twice ``CALL_TIMEOUT``.
+off — is asked again where asking again leaves the remote as one asking would: a listing, a
+file's entry, the remote's features or space, a file's content, a folder made, a fingerprint
+job's state. How often, and after what wait, is the session's ``Asking``: once more at once
+by default, for a lookup someone is waiting on — a preview, the folders a window shows, a
+command; and ``unattended`` for a run, a verification or a repair, which waits longer and
+longer between askings so a service that holds every request up for minutes is waited out,
+and whose ``give_up`` — the activity being cancelled — ends the waiting. Only the last asking
+left unanswered raises ``RemoteUnanswered``; the session then asks every later request once
+more at once, as it does a lookup whose answer is not needed (a record's space), so an
+activity ending on a silent remote does not wait it out again for what it records. A request that changes the remote otherwise — a
+move, a write, a deletion — is never asked again, since the first may still be running in
+the engine; nor is the opening of the configuration, whose unlock a second request would
+only wait on again, nor the start of a fingerprint job, nor anything once the engine has
+ended. Seen on a OneDrive remote on the development machine: a request after an hour's copy
+went unanswered for two minutes, and the space asked right after it was answered; and after
+another, every request went unanswered for nearly seven minutes. Every request left
+unanswered is told to the session's ``note`` (the diagnostic log): what was asked, how long
+it waited, what the engine said meanwhile, and how each asking again went — so a log tells
+one request held up from a service that holds up every request. A pause that waits on such
+a request waits on every asking; a cancel ends the waiting between two, and waits only on
+the asking in flight.
 
 Measured on the pinned engine against its own loopback S3, WebDAV and SFTP servers and its
 local and encrypted backends (``tests/test_engine_contract.py``):
@@ -95,6 +103,15 @@ START_PATIENCE = 30.0
 """Seconds a session's engine has to answer before its start is given up."""
 CALL_TIMEOUT = 120.0
 """Seconds one operation may take; a listing of a large folder takes the longest."""
+UNATTENDED_WAITS = (30.0, 60.0, 120.0, 240.0)
+"""Seconds an unattended activity waits before each further asking of a request left
+unanswered: four more askings, the wait doubling from half a minute. With every asking
+taking its whole ``CALL_TIMEOUT``, the last ends about eighteen minutes after the first
+began, so a service silent for up to about fifteen minutes is waited out — the one seen
+silent on the development machine, for nearly seven, is answered by the third asking.
+Longer than that is the remote not answering, and the next run converges."""
+GIVE_UP_LOOK = 0.5
+"""Seconds between two looks at an ``Asking``'s ``give_up`` while it waits."""
 
 Note = Callable[[str], None]
 """Told, in words, each request the engine gave no whole answer to and how asking again went."""
@@ -115,6 +132,43 @@ class RemoteError(EngineError):
 
 class RemoteUnanswered(RemoteError):
     """An operation the session's engine gave no whole answer to: not reached, or broken off."""
+
+
+def _never() -> bool:
+    return False
+
+
+@dataclass(frozen=True)
+class Asking:
+    """How a session asks again a request it may ask again (the module's docstring):
+    ``waits`` holds the seconds waited before each further asking, so its length is how many
+    times the request is asked again; ``give_up`` ends the waiting once it says so, looked at
+    every ``GIVE_UP_LOOK``, the request then not asked again."""
+
+    waits: Tuple[float, ...] = (0.0,)
+    give_up: Callable[[], bool] = field(default=_never, compare=False)
+
+    def __post_init__(self):
+        if not self.waits or any(w < 0 for w in self.waits):
+            raise ValueError(f"an asking needs one wait or more, none negative: {self.waits}")
+
+    def plan(self, asked: int) -> str:
+        """The note's words for the asking after ``asked`` askings."""
+        wait = self.waits[asked - 1]
+        if len(self.waits) == 1 and not wait:
+            return "it is asked once more"
+        when = "at once" if not wait else f"in {wait:g} s"
+        return f"it is asked again {when} (asking {asked + 1} of {len(self.waits) + 1})"
+
+
+ASK_ONCE_MORE = Asking()
+"""A lookup someone is waiting on: asked once more, at once."""
+
+
+def unattended(give_up: Callable[[], bool]) -> Asking:
+    """A run's, a verification's or a repair's asking: ``UNATTENDED_WAITS``, the waiting
+    ended once ``give_up`` — the activity being cancelled — says so."""
+    return Asking(UNATTENDED_WAITS, give_up)
 
 
 @dataclass(frozen=True)
@@ -271,13 +325,15 @@ class RemoteSession:
     it is given with; '' is that folder itself. Each operation raises ``RemoteError`` with
     the engine's reason when it fails; a path that is not there is an answer (None or
     False) where the operation says so. ``note``: where each request left unanswered is
-    told (the module's docstring); nowhere when not given."""
+    told (the module's docstring); nowhere when not given. ``asking``: how a request left
+    unanswered is asked again."""
 
     def __init__(self, engine: Engine, configuration: Configuration, *, patience: float = START_PATIENCE,
-                 note: Optional[Note] = None):
+                 note: Optional[Note] = None, asking: Asking = ASK_ONCE_MORE):
         self.engine = engine
         self.configuration = configuration
         self._note: Note = note or (lambda text: None)
+        self._asking = asking
         self._control = RemoteControl()
         self._said: deque = deque(maxlen=_SAID_KEPT)     # (monotonic time, line)
         self._said_lock = threading.Lock()
@@ -374,45 +430,91 @@ class RemoteSession:
 
     # --- calls -------------------------------------------------------------------
 
-    def _asked(self, what: str, attempt: Callable[[], _T], *, repeatable: bool) -> _T:
+    def _asked(self, what: str, attempt: Callable[[], _T], *, repeatable: bool,
+               asking: Optional[Asking] = None) -> _T:
         """``attempt``'s answer, ``what`` naming the request for the diagnostic log. One the
         engine gives no whole answer to (``RemoteUnanswered``) is told to ``note`` and, where
-        ``repeatable`` — asking again leaves the remote as one asking would — asked once more,
-        unless the engine has ended; a second left unanswered, or a first not asked again, is
-        raised, and a second the engine refuses raises its ``RemoteError`` as a first would."""
+        ``repeatable`` — asking again leaves the remote as one asking would — asked again as
+        ``asking`` says, the session's own unless given, until the engine has ended or its
+        ``give_up`` says so; the last left unanswered, or a first not asked again, is raised,
+        and one asked again that the engine refuses raises its ``RemoteError`` as a first
+        would. A request the session's own asking leaves unanswered, or gives up on, settles
+        the session (``_settle``)."""
+        own, asking = asking is None, asking or self._asking
         started = time.monotonic()
         try:
             return attempt()
         except RemoteUnanswered as exc:
-            first = exc
+            unanswered = exc
         heard = " | ".join(self._said_since(started)) or "nothing"
-        head = f"remote session: {what} got no whole answer after {time.monotonic() - started:.1f} s ({first})"
-        if self._process.poll() is not None:
-            self._note(f"{head}; the engine has ended, so it is not asked again; the engine said meanwhile: {heard}")
-            raise first
-        if not repeatable:
+        head = f"remote session: {what} got no whole answer after {time.monotonic() - started:.1f} s ({unanswered})"
+        if not repeatable and self._process.poll() is None:
             self._note(f"{head}; it is not asked again; the engine said meanwhile: {heard}")
-            raise first
-        self._note(f"{head}; it is asked once more; the engine said meanwhile: {heard}")
-        again = time.monotonic()
-        try:
-            found = attempt()
-        except RemoteUnanswered as second:
-            heard = " | ".join(self._said_since(again)) or "nothing"
-            self._note(f"remote session: {what} got no whole answer when asked again either, after "
-                       f"{time.monotonic() - again:.1f} s ({second}); the engine said meanwhile: {heard}")
-            raise
-        except RemoteError as refusal:
+            raise unanswered
+        for asked in range(1, len(asking.waits) + 1):
+            if self._process.poll() is not None:
+                self._note(f"{head}; the engine has ended, so it is not asked again; the engine said meanwhile: "
+                           f"{heard}")
+                raise unanswered
+            if asking.give_up():
+                self._note(f"{head}; it is not asked again, since the work it serves is being cancelled; the engine "
+                           f"said meanwhile: {heard}")
+                self._settle(own, asking)
+                raise unanswered
+            self._note(f"{head}; {asking.plan(asked)}; the engine said meanwhile: {heard}")
+            if not self._waited(asking, asking.waits[asked - 1]):
+                self._note(f"remote session: {what} is not asked again: the work it serves is being cancelled")
+                self._settle(own, asking)
+                raise unanswered
+            again = time.monotonic()
+            try:
+                found = attempt()
+            except RemoteUnanswered as exc:
+                unanswered, heard = exc, " | ".join(self._said_since(again)) or "nothing"
+                waited = f"after {time.monotonic() - again:.1f} s ({exc})"
+                if asked < len(asking.waits):
+                    head = f"remote session: {what} got no whole answer when asked again, {waited}"
+                    continue
+                self._note(f"remote session: {what} got no whole answer when asked again either, {waited}; the "
+                           f"engine said meanwhile: {heard}")
+                self._settle(own, asking)
+                raise
+            except RemoteError as refusal:
+                self._note(f"remote session: {what} was answered when asked again, after "
+                           f"{time.monotonic() - again:.1f} s, with a refusal: {refusal}")
+                raise
             self._note(f"remote session: {what} was answered when asked again, after "
-                       f"{time.monotonic() - again:.1f} s, with a refusal: {refusal}")
-            raise
-        self._note(f"remote session: {what} was answered when asked again, after {time.monotonic() - again:.1f} s")
-        return found
+                       f"{time.monotonic() - again:.1f} s")
+            return found
+        raise unanswered                     # not reached: the last asking returns or raises
 
-    def _call(self, method: str, body: dict, timeout: float = CALL_TIMEOUT, *, repeatable: bool = False) -> dict:
-        """The method's answer; ``repeatable``: as ``_asked``."""
+    @staticmethod
+    def _waited(asking: Asking, seconds: float) -> bool:
+        """Wait ``seconds`` before asking again; False once ``asking``'s ``give_up`` says so,
+        looked at every ``GIVE_UP_LOOK`` through the wait."""
+        deadline = time.monotonic() + seconds
+        while not asking.give_up():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(left, GIVE_UP_LOOK))
+        return False
+
+    def _settle(self, own: bool, asking: Asking) -> None:
+        """After the session's own asking left a request unanswered or gave up on it: every
+        later request of the session is asked once more at once. The remote has shown it does
+        not answer, and what the activity asks next records how it ended — the versions batch
+        it left, the space a record reports — which is not worth that wait again."""
+        if own and asking != ASK_ONCE_MORE:
+            self._asking = ASK_ONCE_MORE
+            self._note("remote session: the remote did not answer, so every later request of this session is "
+                       "asked once more at once")
+
+    def _call(self, method: str, body: dict, timeout: float = CALL_TIMEOUT, *, repeatable: bool = False,
+              asking: Optional[Asking] = None) -> dict:
+        """The method's answer; ``repeatable`` and ``asking``: as ``_asked``."""
         return self._asked(_request_words(method, body), lambda: self._call_once(method, body, timeout),
-                           repeatable=repeatable)
+                           repeatable=repeatable, asking=asking)
 
     def _call_once(self, method: str, body: dict, timeout: float) -> dict:
         try:
@@ -457,10 +559,11 @@ class RemoteSession:
             raise
         return True
 
-    def space(self, root: RemoteRoot) -> Optional[Space]:
-        """The space the service reports for the folder, or None when it reports none."""
+    def space(self, root: RemoteRoot, *, asking: Optional[Asking] = None) -> Optional[Space]:
+        """The space the service reports for the folder, or None when it reports none.
+        ``asking``: as ``_asked``."""
         try:
-            about = self._call("operations/about", {"fs": root.fs}, repeatable=True)
+            about = self._call("operations/about", {"fs": root.fs}, repeatable=True, asking=asking)
         except RemoteError as exc:
             if "doesn't support about" in str(exc):
                 return None
@@ -556,7 +659,7 @@ class RemoteSession:
 
     def open_file(self, root: RemoteRoot, relative: str) -> Optional[BinaryIO]:
         """The file's content as a stream read from its start, for a file too large to hold
-        whole; None when it is not there. Opening it is asked once more when unanswered; a read
+        whole; None when it is not there. Opening it is asked again when unanswered; a read
         of the stream that the engine breaks off raises ``RemoteError``; the caller closes it."""
         response = self._asked(_request_words("read", {"fs": root.joined(relative).fs}),
                                lambda: self._served_once(root, relative, {}), repeatable=True)

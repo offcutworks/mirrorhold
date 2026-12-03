@@ -3,8 +3,9 @@
 Its state lives in ``editor_model.JobDraft``; every change re-runs the core's validation
 a moment after the last keystroke and shows the findings under *Checks*. *Save* is
 enabled only while nothing is refused. The source's folder is typed into its field or
-chosen with *Browse...*; a typed one is checked when the field is left or Enter is
-pressed, and before a save, and a wrong path is said beneath the field, which keeps what
+chosen with *Browse...*; a typed or pasted one is taken a moment after the last change
+once it names a folder that exists, and is checked when the field is left or Enter is
+pressed, and before a save, where a wrong path is said beneath the field, which keeps what
 was typed. A destination is added through a small window of its own
 (``DestinationWindow``), whose field takes a folder not made yet, or a remote the engine
 lists and a folder in it, typed or browsed. *Source* offers reading from a snapshot of the
@@ -76,6 +77,7 @@ class EditorWindow:
         self._remotes_asked: set = set()       # the remote folders the engine was asked about
         self._asking: Optional[Background] = None
         self._pending = None
+        self._source_pending = None            # the quiet take a change of the source's field has scheduled
         self._wanted: Optional[tuple] = None   # a size this window asked for and has not reached yet
         self._size: Optional[tuple] = None     # the window's size once it reached the one asked for
         self._resized = False                  # whether the user has resized the window
@@ -83,6 +85,7 @@ class EditorWindow:
         w = self.window = tk.Toplevel(parent)
         w.title("Edit job" if job else "New job")
         w.bind("<Configure>", self._configured, add="+")
+        w.bind("<Destroy>", self._destroyed, add="+")
         frame = ttk.Frame(w, padding=em(w, 0.7))
         frame.grid(sticky="nsew")
         w.columnconfigure(0, weight=1)
@@ -172,6 +175,7 @@ class EditorWindow:
         entry.grid(row=0, column=1, sticky="ew")
         entry.bind("<FocusOut>", lambda e: self.window.after_idle(self._left_source), add="+")
         entry.bind("<Return>", lambda e: self._take_source(again=True), add="+")
+        self.source_text.trace_add("write", lambda *a: self._source_typed())
         self.browse = ttk.Button(box, text="Browse...", command=self._browse_source)
         self.browse.grid(row=0, column=2, padx=(PAD, 0))
         self.source_detail = ttk.Label(box, text="")
@@ -232,7 +236,8 @@ class EditorWindow:
         Hint(editor_files, "Office owner files (~$*), Word temporaries and LibreOffice locks.")
         patterns = ttk.Label(box, text="Your patterns, one per line:")
         patterns.grid(row=2, column=0, sticky="w", pady=(PAD, 0))
-        Hint(patterns, "Read as .gitignore reads them. Always excluded at a drive root: the recycle bin, System "
+        Hint(patterns, "Read as .gitignore reads them, relative to the source folder; a full path pasted from "
+                       "inside it is kept relative to it. Always excluded at a drive root: the recycle bin, System "
                        "Volume Information, page, swap, hibernation and dump files. Links are never followed.")
         self.patterns = tk.Text(box, height=3, width=40, wrap="none", undo=True)
         self.patterns.insert("1.0", self.draft.patterns_text)
@@ -531,6 +536,49 @@ class EditorWindow:
         if focus is not None and focus is not self.browse:
             self._take_source()
 
+    def _destroyed(self, event) -> None:
+        """The window closed — saved, cancelled or Escape: a check it scheduled is cancelled
+        with it, since Tk deletes the callback with the window and would report it gone."""
+        if event.widget is not self.window:
+            return
+        for pending in (self._pending, self._source_pending):
+            if pending is not None:
+                self.window.after_cancel(pending)
+        self._pending = self._source_pending = None
+
+    def _source_typed(self) -> None:
+        """The source's field changed, typed or pasted: tried a moment after the last
+        change (``_try_source``), so that a pasted path needs neither Enter nor leaving the
+        field — *Save* stays disabled until there is a source, and clicking it moves no
+        focus."""
+        if self._source_pending is not None:
+            self.window.after_cancel(self._source_pending)
+        self._source_pending = self.window.after(_DELAY_MS, self._try_source)
+
+    def _try_source(self) -> None:
+        """Take the field's text as the source when it names a folder that exists, without
+        rewriting the field under the user's cursor or scanning the drives again. A path not
+        right yet is no source, and says nothing until the field is left, Enter is pressed
+        or the job saved (``_take_source``), which also shows a taken path as it is kept."""
+        self._source_pending = None
+        if not self.window.winfo_exists() or not self.draft.source_editable:
+            return
+        text = self.source_text.get()
+        if text == self._source_shown:          # shown or checked already, the field's own refresh included
+            return
+        path, taken = typed_path(text), False
+        if path and os.path.isdir(path):        # a file is said wrong only when the field is checked
+            try:
+                self.draft.set_source(path, self.volumes)
+                taken = True
+            except EndpointError:
+                pass
+        if not taken:
+            self.draft.clear_source()
+        self._refresh_source(keep_text=True)
+        self._refresh_destinations()
+        self._validate()
+
     def _take_source(self, *, again: bool = False) -> None:
         """Check the source's field as typed: an empty field is no source, a wrong path
         no source with what is wrong said beneath it. Text already shown or checked is
@@ -585,9 +633,11 @@ class EditorWindow:
             self._refresh_destinations(select=max(0, min(len(self.draft.destinations) - 1, position + step)))
             self._validate()
 
-    def _refresh_source(self, problem: Optional[str] = None):
+    def _refresh_source(self, problem: Optional[str] = None, *, keep_text: bool = False):
         """Show the draft's source in its field, or, given ``problem``, keep what was typed
-        and say beneath it what is wrong with it."""
+        and say beneath it what is wrong with it. ``keep_text``: the field is being typed
+        in (``_try_source``) — only the lines beneath it change, a problem already said
+        stays, and the field still counts as unchecked."""
         enabled, note = snapshot_choice(self.draft, self.volumes)
         set_enabled(self.snapshot_button, enabled)
         if enabled:                     # what the choice does is its hint; only why it is disabled is a line
@@ -596,6 +646,13 @@ class EditorWindow:
         else:
             self.snapshot_note.configure(text=note)
             self.snapshot_note.grid()
+        if keep_text:
+            if self.draft.source is not None:
+                _folder, drive, _free = endpoint_line(self.draft.source, self.volumes)
+                self.source_detail.configure(text=drive, style=tone_style(Tone.NORMAL))
+            elif not self._source_wrong:
+                self.source_detail.configure(text=SOURCE_PROMPT, style=tone_style(Tone.NORMAL))
+            return
         if problem is not None:
             self.source_detail.configure(text=problem, style=tone_style(Tone.PROBLEM))
         elif self.draft.source is None:

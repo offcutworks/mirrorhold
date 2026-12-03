@@ -27,7 +27,10 @@ opening a cloud-only placeholder would download it.
   the path relative to the source root; any other pattern matches a file or folder
   name at any depth; a trailing separator restricts either to folders. ``*``, ``?`` and
   ``[...]`` are wildcards (``*`` also crosses separators in a path pattern); matching
-  ignores case. An excluded folder is skipped whole.
+  ignores case. An excluded folder is skipped whole. A pattern naming a full path of this
+  computer (``D:\\Work\\Temp``, ``\\\\server\\share``) matches nothing; one inside the
+  source's folder is the path pattern relative to it (``relative_pattern``), which the job
+  editor saves in its place, and validation warns of any left (``is_full_path``).
 
 Every exclusion applies to both sides of a pair: what a source excludes is invisible on
 its destinations too, so excluding a file later never moves its existing copies into
@@ -38,6 +41,8 @@ run lists it, and no repair replaces a copy in it.
 from __future__ import annotations
 
 import fnmatch
+import os
+import re
 from dataclasses import dataclass
 from typing import Iterable, Optional, Tuple
 
@@ -91,6 +96,40 @@ def _matches_any(name: str, patterns: Iterable[str]) -> bool:
 
 def is_sync_client_artefact(name: str) -> bool:
     return _matches_any(name, SYNC_CLIENT_ARTEFACTS)
+
+
+_FULL_PATH = re.compile(r"^(?:[A-Za-z]:|[\\/]{2}[^\\/]+[\\/][^\\/])")
+"""A drive letter, with its root or without (``D:Work``: no file name holds a colon), or a
+network path's server and share; ``//build/``, an anchored folder pattern, is none."""
+
+
+def _unquoted(text: str) -> str:
+    """``text`` without its spaces and one pair of quotes around it: double, as Explorer's
+    *Copy as path* puts them, or single, as a terminal does."""
+    text = text.strip()
+    return text[1:-1].strip() if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'" else text
+
+
+def is_full_path(pattern: str) -> bool:
+    """Whether a user's pattern names a full path of this computer, quoted or not: it
+    matches nothing, since a pattern is matched against paths relative to the source."""
+    return bool(_FULL_PATH.match(_unquoted(pattern)))
+
+
+def relative_pattern(pattern: str, root: str) -> Optional[str]:
+    """The path pattern a full path inside ``root`` (the source's folder on this computer)
+    means — ``\\Projects\\old`` for ``D:\\Work\\Projects\\old`` under ``D:\\Work``, a trailing
+    separator kept, a ``[`` escaped (``[[]``) since a folder's name is literal where a
+    pattern reads ``[...]`` as a wildcard — or None for a pattern that names no full path,
+    or one outside ``root`` or ``root`` itself."""
+    if not is_full_path(pattern):
+        return None
+    text = _unquoted(pattern).replace("/", "\\")
+    base = os.path.normpath(root).rstrip("\\")
+    if not text.casefold().startswith(base.casefold() + "\\"):
+        return None
+    rest = text[len(base):]
+    return rest.replace("[", "[[]") if rest.strip("\\") else None
 
 
 def is_transient_editor_file(name: str) -> bool:

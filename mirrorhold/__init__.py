@@ -101,7 +101,8 @@ confirms it, or, onto a folder that holds nothing, the user's go-ahead for a fir
 backup, which needs no preview and lapses should the folder hold something by the time
 the run lists it. What a folder already holds and the source does not is left where it
 is, by that first run and every later one, unless the user chose to move it into
-versions: the destination is then shared, its job owning only the top-level names it put
+versions, or to delete it permanently before anything is copied, which frees its space;
+left, the destination is then shared, its job owning only the top-level names it put
 there (``endpoints.shared``, ``planning.sharing``), and a folder no run may touch inside
 it — a synchronised folder, another job's source, one Windows or this tool needs — leaves
 no other choice. Callers watch and control a run through files beside
@@ -110,7 +111,9 @@ snapshot of the source's volume made for it when it can (``snapshots``), as it i
 otherwise, and records which and why; a file it could not back up is counted run by
 run, and one left unbacked-up twice in a row is brought to the user's attention. When
 the job has opted in, a run deletes a verified destination's versions batches older
-than the job's days — the one permanent deletion — and every run records the free
+than the job's days — the one standing permanent deletion, beside a first run's of what
+its folder held, which only the user's confirmation in a preview makes — and every run
+records the free
 space it left (``maintenance``). A full verification, a manual action, reads both
 copies of every file of a destination and compares them, in a core process of its own
 that gives way to a waiting run it holds back. Runs and verifications work at the same

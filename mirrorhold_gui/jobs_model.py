@@ -31,8 +31,10 @@ before it has asked for its turn and as it is admitted; a verification of it in
 progress, with the share it has compared ("Verifying 42 %", "Verifying new copies
 42 %"), or waiting its turn alike; a
 repair of it in progress ("Replacing copies"), or waiting its turn; its
-drive two drives match (refused); its drive not attached; a marker naming another job,
-or unreadable; no marker yet — its first run waits for the user: a folder that holds
+drive two drives match (refused); its drive not attached; a marker naming another job, or
+a remote whose last run stopped at one — "Another job's folder: review", in the attention
+tone, a review whose preview plans taking the folder over (``take_over``) — or an
+unreadable marker; no marker yet — its first run waits for the user: a folder that holds
 nothing (or does not exist yet) for the go-ahead of a first backup, which the window
 asks in one question (``first_backup_question``), a folder that holds something for a
 review of it in the preview, and one whose contents are not known yet for a
@@ -73,7 +75,8 @@ attention tone; the words carry it, the colour only reinforces them.
 A remote destination is never asked at a look: all the list says of one comes from the
 records. Its first run is confirmed once a run was applied there, which stands in for its
 marker; its free space is the last a run recorded; a last run that could not reach it reads
-"Waits for its remote"; a run that found it does not encrypt adds so to its folder. What
+"Waits for its remote"; a last run that stopped at another job's marker reads "Another
+job's folder: review"; a run that found it does not encrypt adds so to its folder. What
 the records cannot say — a first run's folder holding anything — is confirmed through the
 preview, and the activities the list offers check for themselves as they start.
 
@@ -111,8 +114,9 @@ from mirrorhold.maintenance.verification import (VerificationMode, VerificationR
 from mirrorhold.planning.listing import Occupancy
 from mirrorhold.records.admission import WaitedFor, line_words, starting
 from mirrorhold.records.diagnostics import ActivityLog
-from mirrorhold.records.record import (FIRST_RUN_REASON, HOLDS_CONTENT_REASON, LEFT_BY_USER, NEVER_BEGUN, PROCESS_ENDED,
-                                       SHARED_RECORD_LOST, Outcome, RunRecord, destination_state, reached)
+from mirrorhold.records.record import (FIRST_RUN_REASON, HOLDS_CONTENT_REASON, LEFT_BY_USER, MARKER_MISMATCH,
+                                       NEVER_BEGUN, PROCESS_ENDED, SHARED_RECORD_LOST, Outcome, RunRecord,
+                                       destination_state, reached)
 from mirrorhold.records.status import UNREADABLE, ObservedRun, Phase, is_repair, is_run, is_verification, place_of
 from mirrorhold.run.gate import Hold
 from mirrorhold.run.runner import NAMES_AMBIGUOUS, REMOTE_FAILED, SHARED_RECORD_UNREADABLE, SYSTEM_FOLDER_CODE
@@ -128,6 +132,8 @@ REPAIR_WAITING = "Waiting to replace copies"
 UNREAD_RUN = f"Run in progress - {UNREADABLE}"
 UNREAD_VERIFICATION = f"Verification in progress - {UNREADABLE}"
 UNREAD_REPAIR = f"Repair in progress - {UNREADABLE}"
+TAKE_OVER_STATUS = "Another job's folder: review"
+"""A destination at another job's marker: its review previews taking the folder over."""
 
 _UNREAD = "unread"
 """The key marking what the list knows of an activity whose status cannot be read now
@@ -142,7 +148,7 @@ _REASON_WORDS = {
     "insufficient-space": "not enough free space",
     "fat32-large-file": "a file too large for FAT32",
     "volume-ambiguous": "two drives match",
-    "marker-mismatch": "the folder belongs to another job",
+    MARKER_MISMATCH: "the folder belongs to another job",
     "marker-unreadable": "its marker cannot be read",
     "source-unlistable": "the source cannot be listed",
     "source-missing": "the source folder is missing",
@@ -272,6 +278,7 @@ class DestinationRow:
     repairing: bool = False          # a repair of it is in progress
     can_repair: bool = False         # a repair of the copies its latest finished pass found to differ can start now
     switched_on: bool = True         # its switch (``Destination.switched_on``)
+    take_over: bool = False          # at another job's marker: its review previews taking the folder over
 
     @property
     def iid(self) -> str:
@@ -343,8 +350,15 @@ class JobRow:
 
     @property
     def needs_other_review(self) -> bool:
-        """Something besides a first backup's go-ahead waits for the user."""
-        return any(d.needs_review and not d.first_backup for d in self.destinations)
+        """Something besides a first backup's go-ahead or a folder to take over waits for the
+        user: what its run holds for confirmation."""
+        return any(d.needs_review and not d.first_backup and not d.take_over for d in self.destinations)
+
+    @property
+    def take_overs(self) -> Tuple[DestinationRow, ...]:
+        """Its destinations at another job's marker: a run stops there, touching nothing, until
+        a review takes the folder over."""
+        return tuple(d for d in self.destinations if d.take_over)
 
     def serving(self, destinations: Optional[Collection[str]]) -> "JobRow":
         """The job as a run of ``destinations`` (markers) sees it: its rows of those alone,
@@ -683,8 +697,10 @@ def _destination_row(job: Job, index: int, volumes: Sequence[VolumeInfo],
         return DestinationRow(status="Stopped: two drives match", tone=Tone.PROBLEM, **common)
     if not reachable:
         return DestinationRow(status="Waits for its drive", tone=Tone.ABSENT, **common)
-    if marker is MarkerState.MISMATCH:
-        return DestinationRow(status="Stopped: the folder belongs to another job", tone=Tone.PROBLEM, **common)
+    if marker is MarkerState.MISMATCH or (remote is not None and last is not None
+                                          and last.outcome is Outcome.STOPPED and MARKER_MISMATCH in last.reasons):
+        return DestinationRow(status=TAKE_OVER_STATUS, tone=Tone.ATTENTION, needs_review=True, take_over=True,
+                              **common)
     if marker is MarkerState.UNREADABLE:
         return DestinationRow(status="Stopped: its marker cannot be read", tone=Tone.PROBLEM, **common)
     stopped_first = remote is not None and last is not None and last.outcome in (Outcome.STOPPED, Outcome.FAILED)
@@ -932,7 +948,10 @@ def first_backup_question(job: JobRow) -> Optional[Question]:
     for d in job.destinations:
         if d.first_backup or not d.attached:
             continue
-        if d.marker is MarkerState.MISSING:
+        if d.take_over:
+            lines.append(f"Destination {d.index}, {d.folder}: another job's folder, left untouched until you take "
+                         "it over (Review and confirm...).")
+        elif d.marker is MarkerState.MISSING:
             holds = ", already holds files:" if d.occupancy is Occupancy.OCCUPIED else ":"
             lines.append(f"Destination {d.index}, {d.folder}{holds} its first run waits for your review "
                          "(Review and confirm...).")

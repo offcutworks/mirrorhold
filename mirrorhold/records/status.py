@@ -97,6 +97,7 @@ class Phase(str, Enum):
     PLANNING = "planning"
     RENAMING = "renaming"
     MOVING = "moving into versions"
+    DELETING = "deleting permanently"     # what a first run confirmed to delete, before the copy
     CHECKING = "checking changed files"   # each opened the engine's way before the copy
     COPYING = "copying"
     FINISHING = "finishing"
@@ -591,7 +592,7 @@ def reap_interrupted(layout: RuntimeLayout) -> List[RunRecord]:
             left["files_to_copy"] = max(0, planned["files_to_copy"] - done["files_copied"] - done["files_identical"])
             left["bytes_to_copy"] = max(0, planned["bytes_to_copy"] - done["bytes_copied"] - done["bytes_identical"])
             left["removals"] = max(0, planned["deleted_files"] + planned["changed_files"] - done["moved_to_versions"]
-                                   - done["files_identical"])
+                                   - done["deleted_permanently"] - done["files_identical"])
             left["renames"] = max(0, planned["renames"] - done["renamed"])
             record = RunRecord(observed.run_id, doc.get("job_id", ""), doc.get("job_name", ""), doc["marker_id"],
                                int(doc["pair_index"]), doc.get("trigger", ""), doc["pair_started"],

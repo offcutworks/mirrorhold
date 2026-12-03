@@ -41,6 +41,7 @@ import unittest
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from support import GIB, PROJECT, TempDirTest, endpoint, every_destination, held, live_activity, volume
 from test_engine_contract import INSTALLED
@@ -86,7 +87,7 @@ from mirrorhold_gui.about_model import (MISSING_LICENCE, about_content, about_ti
                                        notices_path)
 from mirrorhold_gui.shipped_model import ICON_FILE_NAME, NOTICES_FILE_NAME, icon_path, read_text
 from mirrorhold_gui.editor_model import (ASKING_REMOTE, LAST_DAY_CHOICE, NO_SNAPSHOT_NOTE, NOTE, REFUSED,
-                                          SNAPSHOT_NOTE, JobDraft, check, cleanup_question, endpoint_line, path_problem,
+                                          SNAPSHOT_NOTE, WARNING, JobDraft, check, cleanup_question, endpoint_line, path_problem,
                                           snapshot_choice, typed_path)
 from mirrorhold_gui.history_model import (JobHistory, empty_words, history_entries, history_file_name, history_rows,
                                           log_file_name, log_of, record_details, result_words, save_history,
@@ -103,7 +104,8 @@ from mirrorhold_gui.prefs_model import (AT_THE_SAME_TIME, AUTOMATIC, DRIVE_NOTE,
                                         installation_view, read_remotes, remotes_draft, set_up_here_question,
                                         with_drive_turns, with_engine, with_keep_awake, with_name_at_shutdown,
                                         with_notifications)
-from mirrorhold_gui.preview_model import PairState, PreviewWorker, Quantity, WorkerState, summarise, ticket_to_run
+from mirrorhold_gui.preview_model import (TAKE_OVER_LINE, PairState, PreviewWorker, Quantity, WorkerState,
+                                          deletion_warning, summarise, ticket_to_run, with_choices)
 from mirrorhold_gui.refresh import Refresher, RunWatcher, Settling, ended_runs, observe
 from mirrorhold_gui.remote_model import (NAME_CONFIGURATION, Background, RemoteAccess, at_top, child_folder,
                                          parent_folder, window_message)
@@ -222,11 +224,25 @@ class JobRowsTest(unittest.TestCase):
         stopped = self.rows(records=[record(self.job, 1, Outcome.STOPPED, reasons=("insufficient-space",))])
         self.assertEqual(stopped.destinations[0].status, "Stopped: not enough free space")
         foreign = self.rows(marker=MarkerState.MISMATCH)
-        self.assertEqual(foreign.destinations[0].status, "Stopped: the folder belongs to another job")
+        self.assertEqual(foreign.destinations[0].status, "Another job's folder: review")
         clone = replace(self.d, device="\\\\?\\Volume{clone}\\", mount_points=("K:\\",))
         twice = self.rows(volumes=(self.s, self.d, clone), marker=None)
         self.assertEqual((twice.destinations[0].drive, twice.destinations[0].status),
                          ("two drives match", "Stopped: two drives match"))
+
+    def test_a_folder_another_jobs_marker_names_asks_for_the_review_that_takes_it_over(self):
+        row = self.rows(marker=MarkerState.MISMATCH)
+        first = row.destinations[0]
+        self.assertEqual((first.status, first.tone, first.needs_review, first.take_over),
+                         ("Another job's folder: review", Tone.ATTENTION, True, True))
+        self.assertEqual((row.status, row.tone), ("Needs your review", Tone.ATTENTION))
+
+    def test_only_a_folder_another_jobs_marker_names_offers_taking_it_over(self):
+        self.assertTrue(self.rows(marker=MarkerState.MISMATCH).destinations[0].take_over)
+        for marker in (MarkerState.MATCH, MarkerState.MISSING, MarkerState.UNREADABLE):
+            self.assertFalse(self.rows(marker=marker).destinations[0].take_over, marker)
+        running = self.rows(marker=MarkerState.MISMATCH, runs=[live(self.job, phase="copying", pair_index=1)])
+        self.assertFalse(running.destinations[0].take_over)
 
     def test_a_run_in_progress_shows_on_its_destinations(self):
         row = self.rows(runs=[live(self.job, phase="copying", pair_index=1)])
@@ -301,6 +317,23 @@ class EditorTest(TempDirTest):
         codes = [c.code for c in result.checks]
         self.assertIn("fat32-timestamps", codes)
         self.assertNotIn("size-checks-deferred", codes)
+
+    def test_a_full_path_inside_the_source_is_kept_relative_and_any_other_is_warned_of(self):
+        draft = self.draft()
+        inside = str(self.vol_s / "Work" / "Projects" / "old")
+        outside = str(self.vol_d / "Elsewhere")
+        draft.patterns_text = f'"{inside}"\n{outside}\n*.tmp'
+        result = check(draft, self.volumes, (), ())
+        self.assertTrue(result.can_save, result.checks)
+        self.assertEqual(result.job.source.exclusions, ("\\Projects\\old", outside, "*.tmp"))
+        self.assertEqual([(c.level, c.text) for c in result.checks if c.code == "exclusion-kept-relative"],
+                         [(NOTE, f'The exclusion "{inside}" is kept as \\Projects\\old, relative to the source.')])
+        warned = [c for c in result.checks if c.code == "exclusion-full-path"]
+        self.assertEqual([c.level for c in warned], [WARNING])
+        self.assertIn(outside, warned[0].text)
+        absent = check(draft, (self.d,), (), ())
+        self.assertEqual(absent.job.source.exclusions[0], f'"{inside}"', "kept as typed while the source is absent")
+        self.assertEqual(len([c for c in absent.checks if c.code == "exclusion-full-path"]), 2)
 
     def test_a_refused_draft_cannot_be_saved(self):
         draft = self.draft()
@@ -622,7 +655,7 @@ class PreviewSummaryTest(PreviewCase):
 
 
 class PreviewChoiceTest(PreviewCase):
-    """A first run into a folder that already holds what the source does not: its two
+    """A first run into a folder that already holds what the source does not: its
     answers, the preview's own leaving that where it is, the destination as it would run by
     each, and the ticket a run takes for the answer given (the maintainer's decision,
     2026-10-11)."""
@@ -640,7 +673,8 @@ class PreviewChoiceTest(PreviewCase):
                                         "are not in the source. Choose what happens to them:")
         self.assertEqual([(c.content, c.label, c.offered) for c in pair.choices],
                          [(Content.LEAVE, "Leave them where they are", True),
-                          (Content.MOVE, "Move them into versions", True)])
+                          (Content.MOVE, "Move them into versions", True),
+                          (Content.DELETE, "Delete them permanently", True)])
         self.assertIs(pair.content, Content.LEAVE)
         self.assertEqual(pair.quantities[0], Quantity("Left as they are", "2 files", "", "Windows, Photos\\old.jpg",
                                                       "left"))
@@ -652,6 +686,48 @@ class PreviewChoiceTest(PreviewCase):
         self.assertEqual(moved.quantities[1].detail, "2 not in the source, 0 replaced by the source's version")
         self.assertEqual({f.why for f in moved.lists["removals"]}, {"not in the source"})
         self.assertEqual(moved.note, "")
+
+    def test_a_first_run_without_the_space_says_why_before_the_choice(self):
+        self.holding()
+        write(self.src, "big.bin", b"x" * 4096)
+        full = replace(self.d, free_bytes=10)
+        summary = self.preview(volumes=(self.s, full))
+        pair = summary.pairs[0]
+        self.assertEqual(pair.state, PairState.CANNOT_RUN)
+        self.assertRegex(pair.headline, r"^CANNOT RUN - needs .+ with its margin; 10 bytes free\. The folder already "
+                                        r"holds files or folders - 2 files there are not in the source\. Leaving them "
+                                        r"or moving them into versions keeps them on this drive: neither frees space\. "
+                                        r"Deleting them permanently frees 32 bytes: not enough for this run\.$")
+        self.assertEqual([c.pair.state for c in pair.choices], [PairState.CANNOT_RUN] * 3)
+        self.assertEqual([c.offered for c in pair.choices], [True, True, True])
+        self.assertFalse(summary.actions.apply_all or summary.actions.keep_held or summary.actions.run_now)
+        self.assertEqual(summary.actions.blocked, "Nothing can run now: see each destination above.")
+
+    def test_a_first_run_previewed_moving_without_the_space_says_why_too(self):
+        self.holding()
+        write(self.src, "big.bin", b"x" * 4096)
+        volumes = FixedVolumeSource((self.s, replace(self.d, free_bytes=10)))
+        pair = summarise(preview_job(self.store, self.job.job_id, volume_source=volumes, sync_roots=(),
+                                     content=Content.MOVE)).pairs[0]
+        self.assertIs(pair.content, Content.MOVE)
+        self.assertEqual([c.pair.state for c in pair.choices], [PairState.CANNOT_RUN] * 3)
+        self.assertRegex(pair.headline, r"^CANNOT RUN - needs .+ with its margin; 10 bytes free\. The folder already "
+                                        r"holds files or folders - 2 files there are not in the source\. .+ neither "
+                                        r"frees space\. Deleting them permanently frees 32 bytes: not enough for this "
+                                        r"run\.$")
+
+    def test_a_first_run_onto_fat32_says_why_without_the_space_words(self):
+        self.holding()
+        write(self.src, "big.bin", "four")
+        fat = replace(self.d, file_system="FAT32")
+        with mock.patch("mirrorhold.run.gate.FAT_MAX_FILE_BYTES", 2), \
+                mock.patch("mirrorhold_gui.preview_model.FAT_MAX_FILE_BYTES", 2):    # big.bin stands for 4 GiB
+            pair = self.preview(volumes=(self.s, fat)).pairs[0]
+        self.assertEqual(pair.state, PairState.CANNOT_RUN)
+        self.assertTrue(pair.headline.startswith("CANNOT RUN - 1 file of 4 GiB or more cannot be stored on FAT32. "
+                                                 "The folder already holds files or folders - 2 files there are not "
+                                                 "in the source."), pair.headline)
+        self.assertNotIn("frees space", pair.headline)
 
     def test_moving_is_shown_but_not_offered_where_another_jobs_source_lies(self):
         write(self.src, "a.txt", "a")
@@ -682,6 +758,89 @@ class PreviewChoiceTest(PreviewCase):
         self.assertEqual(reason_words("destination-contains-system-folder"),
                          "a folder Windows or MirrorHold needs would be written into")
         self.assertEqual(reason_words("shared-record-unreadable"), "its record of what to leave cannot be read")
+
+
+class DeleteChoiceTest(PreviewCase):
+    """The third answer to a first run into a folder holding what the source does not: delete
+    it permanently before anything is copied, freeing its space; the destination's first line
+    and the run buttons follow the answer chosen (the maintainer's decision of 2026-11-27)."""
+
+    holding = PreviewChoiceTest.holding
+
+    def short_of_space(self, spare):
+        """A preview of the folder held with a big file besides, on a drive with ``spare``
+        bytes fewer than leaving or moving needs: its result and its summary."""
+        self.holding()
+        write(self.dst, "Windows\\big.bin", os.urandom(512 * 1024))
+        whole = preview_job(self.store, self.job.job_id, volume_source=FixedVolumeSource((self.s, self.d)),
+                            sync_roots=())
+        needed = whole.pairs[0].assessment.alternatives[1].decision.bytes_needed
+        volumes = FixedVolumeSource((self.s, replace(self.d, free_bytes=needed - spare)))
+        result = preview_job(self.store, self.job.job_id, volume_source=volumes, sync_roots=())
+        return result, summarise(result)
+
+    def test_deleting_is_the_third_answer_with_the_destination_by_it(self):
+        self.holding()
+        pair = self.preview().pairs[0]
+        delete = pair.choices[2]
+        self.assertEqual((delete.content, delete.label, delete.offered),
+                         (Content.DELETE, "Delete them permanently", True))
+        self.assertIn("cannot be recovered - not by this tool, nor from versions", delete.detail)
+        self.assertIs(pair.content, Content.LEAVE, "never the preview's own answer")
+        gone = delete.pair
+        self.assertEqual(gone.headline, pair.headline, "a runnable answer reads the question")
+        self.assertEqual([q.label for q in gone.quantities][:3], ["To copy", "Deleted permanently", "Into versions"])
+        self.assertEqual((gone.quantities[1].files, gone.quantities[1].detail),
+                         ("2 files", "not in the source: deleted before anything is copied, and not recoverable"))
+        self.assertEqual((gone.removals_heading, gone.deletions), ("Deleted permanently", 2))
+        self.assertEqual({f.why for f in gone.lists["removals"]}, {"not in the source; deleted permanently"})
+        self.assertEqual((pair.deletions, pair.choices[1].pair.deletions), (0, 0))
+
+    def test_a_first_run_short_of_space_shows_deleting_as_its_way_out(self):
+        result, summary = self.short_of_space(256 * 1024)
+        pair = summary.pairs[0]
+        self.assertEqual(pair.state, PairState.CANNOT_RUN)
+        self.assertRegex(pair.headline, r"^CANNOT RUN - .+ The folder already holds files or folders - 3 files there "
+                                        r"are not in the source\. Leaving them or moving them into versions keeps them "
+                                        r"on this drive: neither frees space\. Deleting them permanently frees .+: "
+                                        r"enough for this run\.$")
+        self.assertFalse(summary.actions.apply_all)
+        self.assertIsNone(summary.ticket_id)
+        self.assertIs(with_choices(result, summary, {1: Content.LEAVE}), summary)
+        shown = with_choices(result, summary, {1: Content.DELETE})
+        now = shown.pairs[0]
+        self.assertEqual((now.state, now.content, len(now.choices)), (PairState.ADOPTION, Content.DELETE, 3))
+        self.assertTrue(now.headline.startswith("FIRST RUN INTO A FOLDER THAT ALREADY HOLDS FILES OR FOLDERS"))
+        self.assertTrue(shown.actions.apply_all)
+        self.assertEqual(shown.actions.blocked, "")
+        self.assertEqual(deletion_warning(summary, self.job.name), "")
+        self.assertEqual(deletion_warning(shown, "Work"),
+                         f'Delete permanently what the source of "Work" does not hold? {now.title}: 3 files. They '
+                         "are deleted before anything is copied and cannot be recovered - not by this tool, nor from "
+                         "versions.")
+        session = GuiSession(self.store.path, volume_source=FixedVolumeSource((self.s, self.d)), sync_roots=())
+        session.load()
+        ticket = load_ticket(runtime_layout(self.store.path), self.job.job_id,
+                             ticket_to_run(session, result, summary, {1: Content.DELETE}))
+        self.assertIs(ticket.pairs[self.job.destinations[0].marker_id].content, Content.DELETE)
+
+    def test_deleting_that_still_does_not_fit_says_what_it_frees(self):
+        result, summary = self.short_of_space(4 * 1024 * 1024)
+        self.assertRegex(summary.pairs[0].headline, r"Deleting them permanently frees .+: not enough for this run\.$")
+        now = with_choices(result, summary, {1: Content.DELETE}).pairs[0]
+        self.assertEqual(now.state, PairState.CANNOT_RUN)
+        self.assertRegex(now.headline, r"^CANNOT RUN - needs .+ with its margin; .+ free, and deleting what the "
+                                       r"source does not hold frees .+\. The folder already holds files or folders - "
+                                       r"3 files there are not in the source\.$")
+
+    def test_deleting_is_shown_but_not_offered_where_moving_is_not(self):
+        write(self.src, "a.txt", "a")
+        write(self.dst, "Inner\\data.txt", "another job's source")
+        inner = new_job("Inner", endpoint(self.d, "Backup\\Inner"), [endpoint(self.s, "InnerCopy")])
+        self.store.save(StoreContents((self.job, inner)))
+        delete = self.preview().pairs[0].choices[2]
+        self.assertEqual((delete.label, delete.offered), ("Delete them permanently - not offered:", False))
+        self.assertTrue(delete.detail.endswith("the source of job 'Inner', is inside this folder."), delete.detail)
 
 
 class PreviewWorkerTest(PreviewCase):
@@ -716,6 +875,40 @@ class PreviewWorkerTest(PreviewCase):
         worker.join(30)
         self.assertEqual(worker.state, WorkerState.FAILED)
         self.assertIn("no job", worker.error)
+
+    def test_a_preview_asked_to_take_a_folder_over_says_so_first(self):
+        write(self.src, "a.txt", "a")
+        write(self.dst, "theirs.txt", "the other job's file")
+        write_marker(self.dst, Marker("f" * 32, "e" * 32))
+        session = self.session()
+        session.load()
+        plain = PreviewWorker(session, self.job.job_id).start()
+        plain.join(30)
+        self.assertEqual(summarise(plain.result).pairs[0].headline,
+                         "CANNOT RUN - this folder belongs to another job.")
+        worker = PreviewWorker(session, self.job.job_id, take_over=True).start()
+        worker.join(30)
+        self.assertEqual(worker.state, WorkerState.DONE, worker.error)
+        pair = summarise(worker.result).pairs[0]
+        self.assertTrue(pair.headline.startswith(TAKE_OVER_LINE + " FIRST RUN INTO A FOLDER THAT ALREADY HOLDS"),
+                        pair.headline)
+        self.assertEqual(pair.content, Content.LEAVE)
+        self.assertTrue(pair.needs_review)
+
+    def test_a_folder_a_job_in_the_job_file_still_has_is_refused_with_why(self):
+        other = new_job("Other", endpoint(self.s, "Work"), [endpoint(self.d, "Elsewhere")])
+        self.store.save(StoreContents((self.job, other)))
+        write(self.src, "a.txt", "a")
+        write_marker(self.dst, Marker(other.job_id, other.destinations[0].marker_id))
+        session = self.session()
+        session.load()
+        worker = PreviewWorker(session, self.job.job_id, take_over=True).start()
+        worker.join(30)
+        summary = summarise(worker.result)
+        self.assertEqual(summary.pairs[0].headline,
+                         'CANNOT RUN - this folder belongs to another job and cannot be taken over: the job "Other" in '
+                         'this job file has it as a destination; remove it from that job first.')
+        self.assertIsNone(summary.ticket_id)
 
     def test_a_preview_of_some_destinations_previews_those_alone_wherever_the_job_has_put_them(self):
         write(self.src, "a.txt", "a")
@@ -1837,6 +2030,28 @@ class LargeLibraryWordsTest(PreviewCase):
         self.assertEqual(line, "Destination 1: completed - 3 files copied (3.0 MiB), 20,000 already identical, "
                                "0 into versions")
 
+    def test_a_first_runs_permanent_deletion_is_counted_apart_from_versions(self):
+        r = record(self.job, 1, Outcome.COMPLETED, done={"files_copied": 2, "bytes_copied": 2 * 1024 ** 2,
+                                                         "moved_to_versions": 1, "deleted_permanently": 40})
+        r = replace(r, planned={**r.planned, "deleted_files": 40, "changed_files": 1, "to_delete_permanently": 40})
+        details = record_details(r, None)
+        self.assertEqual(details.summary, "Completed. 40 files the destination held and the source did not were "
+                                          "deleted permanently, as you confirmed.")
+        self.assertEqual([row[:3] for row in details.table[2:4]],
+                         [("Into versions", "1", "1"), ("Deleted permanently", "40", "40")])
+        self.assertEqual(details.table[4][0], "Renamed")
+        line = notice_for([r], Notifications()).lines[0]
+        self.assertEqual(line, "Destination 1: completed - 2 files copied (2.0 MiB), 1 into versions, "
+                               "40 deleted permanently")
+        self.assertIn(", 40 not in the source deleted permanently", r.describe())
+        plain = record_details(record(self.job, 1, Outcome.COMPLETED), None)
+        self.assertEqual([row[0] for row in plain.table], ["Files to copy", "Bytes to copy", "Into versions", "Renamed"])
+        cancelled = replace(record(self.job, 1, Outcome.CANCELLED, reasons=("cancelled-immediate",)),
+                            planned={**r.planned}, left={**r.left, "removals": 41})
+        self.assertEqual([row for row in record_details(cancelled, None).table[2:4]],
+                         [("Into versions", "1", "0", "1"), ("Deleted permanently", "40", "0", "40")],
+                         "a run confirmed to delete reads so, though it was cancelled before deleting")
+
     def test_an_adoption_says_same_size_files_are_compared_and_only_dated(self):
         for i in range(3):
             write(self.src, f"IMG_{i}.JPG", f"photo {i}")
@@ -1955,6 +2170,16 @@ class GroupsModelTest(unittest.TestCase):
         title, text = remove_jobs_question((work, pictures.jobs[1]))
         self.assertEqual(title, "Remove jobs")
         self.assertTrue(text.startswith("Remove 2 jobs: Work, Camera?\nNothing is deleted on any drive"))
+
+    def test_the_question_before_several_jobs_names_another_jobs_folder_apart_from_reviews(self):
+        markers = dict(self.markers)
+        markers[(self.phone.job_id, self.phone.destinations[0].marker_id)] = MarkerState.MISMATCH
+        pictures = self.entries(markers=markers)[0]
+        phone = next(job for job in pictures.jobs if job.name == "Phone")
+        lines = run_several(pictures.jobs).text.splitlines()
+        self.assertIn("Another job's folder, left untouched until you take it over (Review and confirm...): "
+                      f"Phone ({phone.destinations[0].folder}).", lines)
+        self.assertFalse(any("needs your review" in line for line in lines), lines)
 
     def test_the_question_before_several_jobs_says_what_sharing_a_drive_means_as_chosen(self):
         pictures = self.entries()[0]
@@ -2229,6 +2454,13 @@ class FirstBackupWordsTest(TempDirTest):
                                     "run waits for your review (Review and confirm...).")
         self.assertIsNone(first_backup_question(self.row((MarkerState.MISSING, MarkerState.MATCH),
                                                          (Occupancy.OCCUPIED,))))
+
+    def test_the_one_question_names_another_jobs_folder_as_left_untouched(self):
+        row = self.row((MarkerState.MISSING, MarkerState.MISMATCH), (Occupancy.MISSING,))
+        self.assertEqual(first_backup_question(row).text.splitlines()[-1],
+                         f"Destination 2, {row.destinations[1].folder}: another job's folder, left untouched until "
+                         "you take it over (Review and confirm...).")
+        self.assertEqual((row.take_overs, row.needs_other_review), ((row.destinations[1],), False))
 
     def test_a_run_of_one_destination_asks_about_that_destination_alone(self):
         row = self.row((MarkerState.MISSING, MarkerState.MISSING), (Occupancy.MISSING, Occupancy.OCCUPIED))
@@ -3531,13 +3763,36 @@ class LostRecordAndRefusalWordsTest(PreviewCase):
                                         "what the folder held where it is. 1 file there is not in the source.")
         self.assertEqual([(c.content, c.label, c.offered) for c in pair.choices],
                          [(Content.LEAVE, "Leave them where they are", True),
-                          (Content.MOVE, "Move them into versions - not offered:", False)])
+                          (Content.MOVE, "Move them into versions - not offered:", False),
+                          (Content.DELETE, "Delete them permanently - not offered:", False)])
         self.assertTrue(pair.choices[0].detail.endswith(
             "Files this job backed up here whose source copies are gone, if any, are among them: they stay as they "
             "are from now on."), pair.choices[0].detail)
         self.assertEqual(pair.choices[1].detail, "this folder's first run left what it held where it is.")
         self.assertIs(pair.content, Content.LEAVE)
         self.assertTrue(pair.needs_review)
+
+    def test_a_lost_record_shows_deleting_but_never_offers_it(self):
+        self.lose_the_record()
+        result = preview_job(self.store, self.job.job_id, volume_source=FixedVolumeSource((self.s, self.d)),
+                             sync_roots=())
+        summary = summarise(result)
+        delete = next(c for c in summary.pairs[0].choices if c.content is Content.DELETE)
+        self.assertEqual((delete.label, delete.offered, delete.detail),
+                         ("Delete them permanently - not offered:", False,
+                          "this folder's first run left what it held where it is."))
+        self.assertIs(with_choices(result, summary, {1: Content.DELETE}), summary, "an answer not offered changes "
+                                                                                  "nothing")
+
+    def test_a_lost_record_without_the_space_says_why_first(self):
+        self.lose_the_record()
+        write(self.src, "big.bin", b"x" * 4096)
+        pair = self.preview(volumes=(self.s, replace(self.d, free_bytes=10))).pairs[0]
+        self.assertEqual(pair.state, PairState.CANNOT_RUN)
+        self.assertRegex(pair.headline, r"^CANNOT RUN - needs .+ with its margin; 10 bytes free\. The record of what "
+                                        r"this folder keeps as it is was lost: its first run left what the folder held "
+                                        r"where it is\. 1 file there is not in the source\. Leaving them keeps them "
+                                        r"on this drive: it frees no space\.$")
 
     def test_a_lost_records_preview_does_not_say_there_are_files_whose_source_copies_are_gone(self):
         """With the record lost nothing tells whether the job backed up there a file whose
@@ -4100,10 +4355,21 @@ class RemoteRowsTest(unittest.TestCase):
         self.assertTrue(row.can_verify, "the verification itself finds out whether it can be reached")
         self.assertEqual(self.row(first, away, self.run_of(Outcome.COMPLETED))[1].status, "Completed")
 
+    def test_a_remote_last_stopped_at_another_jobs_marker_asks_for_the_review_that_takes_it_over(self):
+        mismatch = self.run_of(Outcome.STOPPED, reasons=("marker-mismatch",))
+        for earlier in ((), (self.run_of(Outcome.COMPLETED),)):
+            job, row = self.row(*earlier, mismatch)
+            self.assertEqual((row.status, row.tone, row.needs_review, row.take_over),
+                             ("Another job's folder: review", Tone.ATTENTION, True, True), earlier)
+            self.assertEqual(job.status, "Needs your review")
+        space = self.row(self.run_of(Outcome.STOPPED, reasons=("insufficient-space",)))[1]
+        self.assertEqual((space.status, space.needs_review, space.take_over),
+                         ("Stopped: not enough free space", False, False))
+
     def test_a_first_contact_the_core_stopped_says_why_rather_than_asking_for_a_review(self):
-        stopped = self.run_of(Outcome.STOPPED, reasons=("marker-mismatch",))
+        stopped = self.run_of(Outcome.STOPPED, reasons=("marker-unreadable",))
         row = self.row(stopped)[1]
-        self.assertEqual((row.status, row.needs_review), ("Stopped: the folder belongs to another job", False))
+        self.assertEqual((row.status, row.needs_review), ("Stopped: its marker cannot be read", False))
         row = self.row(self.run_of(Outcome.STOPPED, reasons=(REMOTE_CONFIGURATION_MISSING,)))[1]
         self.assertEqual(row.status, "Stopped: no rclone configuration is set")
 

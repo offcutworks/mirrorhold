@@ -24,7 +24,7 @@ from support import GIB, PROJECT, TempDirTest, endpoint, live_activity, volume
 from mirrorhold.contract_errors import ContractError
 from mirrorhold.endpoints.volumes import FixedVolumeSource
 from mirrorhold.engine.rclone import InFlight, TransferStats, engine_name, local_name, uncarried
-from mirrorhold.jobs.exclusions import EntryFilter, UserPattern
+from mirrorhold.jobs.exclusions import EntryFilter, UserPattern, is_full_path, relative_pattern
 from mirrorhold.jobs.model import DriveTurns, HoldThresholds, new_job
 from mirrorhold.jobs.store import ConfigStore, StoreContents
 from mirrorhold.locations import RuntimeLayout
@@ -117,6 +117,29 @@ class ListingTest(TempDirTest):
         relaxed = list_tree(self.tmp, Side.SOURCE, drive_root=False, entry_filter=EntryFilter(False, False, ()))
         self.assertIn("~$report.docx", relaxed.files)
         self.assertIn(".dropbox.cache\\c.bin", relaxed.files)
+
+    def test_a_full_path_inside_the_source_is_the_path_pattern_it_means(self):
+        root = str(self.tmp / "Work")
+        self.assertEqual(relative_pattern(f"{root}\\Projects\\old", root), "\\Projects\\old")
+        self.assertEqual(relative_pattern(f'"{root.upper()}\\Temp\\"', root), "\\Temp\\")
+        self.assertEqual(relative_pattern(f"{root.replace(chr(92), '/')}/a/*.tmp", root), "\\a\\*.tmp")
+        drive = root[:3]
+        self.assertEqual(relative_pattern(f"{drive}Photos", drive), "\\Photos", "a drive root as the source")
+        for outside in (root, f"{root}\\", f"{root}shop\\x", str(self.tmp / "Other"), "\\\\server\\share\\x", "*.tmp",
+                        "Projects\\old", "\\Projects\\old"):
+            self.assertIsNone(relative_pattern(outside, root), outside)
+        self.assertEqual(relative_pattern(f"'{root}\\Projects\\old'", root), "\\Projects\\old", "a terminal's quotes")
+        self.assertTrue(is_full_path("\\\\server\\share\\x") and is_full_path(f' "{root}" ')
+                        and is_full_path(f"{drive[:2]}Work\\old"), "a drive-relative path matches nothing either")
+        self.assertFalse(is_full_path("\\Projects\\old") or is_full_path("*.tmp") or is_full_path("Work/skip.txt")
+                         or is_full_path("//build/") or is_full_path("'quoted name'"))
+        bracketed = relative_pattern(f"{root}\\Photos [2020]", root)
+        self.assertEqual(bracketed, "\\Photos [[]2020]")
+        self.assertTrue(UserPattern.compile(bracketed).matches("Photos [2020]", "Photos [2020]", True))
+        self.assertFalse(UserPattern.compile(bracketed).matches("Photos 2", "Photos 2", True))
+        pattern = UserPattern.compile(relative_pattern(f"{root}\\Projects\\old", root))
+        self.assertTrue(pattern.matches("Projects\\old", "old", True))
+        self.assertFalse(pattern.matches("x\\Projects\\old", "old", True))
 
     def test_a_folder_pattern_excludes_folders_only(self):
         pattern = UserPattern.compile("cache\\")
@@ -1244,6 +1267,7 @@ class RecordSchemaFourTest(TempDirTest):
         self.assertEqual((doc["schema_version"], doc["done"]["files_identical"], doc["done"]["bytes_identical"]),
                          (RECORD_SCHEMA, 3, 300))
         self.assertEqual(read_records(layout, "j" * 32), [rec])
+        del doc["planned"]["to_delete_permanently"], doc["done"]["deleted_permanently"]     # schema 7's
         del doc["encrypted"]                                      # schema 6's; this record cleaned nothing
         for key in ("files_identical", "bytes_identical"):
             del doc["done"][key]
@@ -1262,12 +1286,29 @@ class RecordSchemaFourTest(TempDirTest):
         with self.assertRaises(ContractError) as refused:
             RunRecord.from_document({**doc, "schema_version": RECORD_SCHEMA + 1})
         self.assertEqual(refused.exception.where, "format")
+        del doc["planned"]["to_delete_permanently"], doc["done"]["deleted_permanently"]     # schema 7's
         del doc["encrypted"]                                      # schema 6's; now only the identical files are extra
         doc["schema_version"] = 3
         with self.assertRaises(ContractError) as refused:         # schema 3 knows no identical files
             RunRecord.from_document(doc)
         self.assertEqual(refused.exception.where, "done")
         self.assertIn("files_identical", refused.exception.message)
+
+    def test_permanent_deletions_round_trip_and_an_older_record_counts_none(self):
+        rec = identical_record(1, 1)
+        rec = replace(rec, planned={**rec.planned, "to_delete_permanently": 4},
+                      done={**rec.done, "deleted_permanently": 3})
+        doc = rec.to_document()
+        self.assertEqual((doc["schema_version"], doc["planned"]["to_delete_permanently"],
+                          doc["done"]["deleted_permanently"]), (7, 4, 3))
+        self.assertEqual(RunRecord.from_document(doc), rec)
+        with self.assertRaises(ContractError):                   # schema 6 knows no permanent deletion
+            RunRecord.from_document({**doc, "schema_version": 6})
+        del doc["planned"]["to_delete_permanently"]
+        del doc["done"]["deleted_permanently"]
+        doc["schema_version"] = 6
+        older = RunRecord.from_document(doc)
+        self.assertEqual((older.planned["to_delete_permanently"], older.done["deleted_permanently"]), (0, 0))
 
     def test_the_throughput_counts_the_bytes_found_identical(self):
         self.assertEqual(identical_record(10, 100 * MiB, copied=10 * MiB, seconds=2.0).throughput, 55 * MiB)

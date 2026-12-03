@@ -2,9 +2,8 @@
 
 Order, each step a safe point for pause and cancel:
 
-1. **The engine's leftovers** (``plan.temporaries``) are removed — the one deletion
-   besides version cleanup the tool performs, and only on a destination it already
-   owned before this run.
+1. **The engine's leftovers** (``plan.temporaries``) are removed — the engine's own
+   unfinished copies, and only on a destination the tool already owned before this run.
 2. **Renames** — folders whose name differs in case, then files (moved or renamed at the
    source, or differing in case alone) — are made on the destination, so nothing renamed
    is copied again. A rename whose new name is taken, or whose file is gone, is skipped
@@ -13,7 +12,11 @@ Order, each step a safe point for pause and cancel:
    into this run's versions batch, keeping their hierarchy. A destination-only folder
    that holds no file at all (no file, no link, nothing hidden), as a reorganisation
    by renames leaves the old folders, is removed instead: it carries no data, and a
-   batch of empty folders would only clutter the versions.
+   batch of empty folders would only clutter the versions. A first run the user confirmed
+   to delete what its destination held and the source does not (``delete_removals``)
+   deletes them permanently instead — folders whole, never entering a link, then files —
+   before anything is copied, so the copies have their space; nothing of them reaches the
+   batch, and what could not be deleted is reported and stays.
 4. **Copies** — the engine copies the new files and, unless removals are held, the
    changed ones, moving each destination file it replaces into the same batch. A
    changed file the engine could not open would lose its destination copy (measured),
@@ -76,6 +79,7 @@ from ..records.admission import stay_paused
 from ..records.status import CancelMode, LiveStatus, Phase
 from ..storage.destination import StorageError
 from ..storage.drive import destination_storage
+from ..wording import counted
 from .control import RunControl, StatusPump
 from .gate import GateDecision
 
@@ -152,7 +156,8 @@ class ApplyResult:
     destination_failure: Optional[str] = None   # a remote stopped answering partway, with why
     transfer_seconds: float = 0.0
     versions_batch: Optional[str] = None
-    removals_done: int = 0        # files moved into versions, by the core or the engine
+    removals_done: int = 0        # files moved into versions, by the core or the engine, or deleted permanently
+    deleted_permanently: int = 0  # files a confirmed first run deleted instead of moving them into versions
 
 
 class _Cancelled(Exception):
@@ -166,9 +171,11 @@ def _files_under(plan: PairPlan) -> Dict[str, int]:
 
 def apply_pair(plan: PairPlan, decision: GateDecision, *, source_root: Path, destination_root,
                batch: VersionsBatch, engine: Engine, control: RunControl, pump: StatusPump, list_path: Path,
-               bandwidth_limit: Optional[str] = None) -> ApplyResult:
+               bandwidth_limit: Optional[str] = None, delete_removals: bool = False) -> ApplyResult:
     """``destination_root``: the destination, a storage (``storage``) or a folder of this
-    computer, which every change reaches it through."""
+    computer, which every change reaches it through. ``delete_removals``: the plan's
+    removals are deleted permanently rather than moved into versions — a first run's, as
+    its ticket confirmed; a changed file's copy still moves into the batch."""
     result = ApplyResult()
     status: LiveStatus = pump.board.status
     source_root, destination = Path(source_root), destination_storage(destination_root)
@@ -184,7 +191,10 @@ def apply_pair(plan: PairPlan, decision: GateDecision, *, source_root: Path, des
         _remove_temporaries(plan, destination, result, status, step)
         if decision.applies_removals:
             _rename(plan, destination, result, status, step)
-            _remove(plan, destination, batch, result, status, step)
+            if delete_removals:
+                _delete(plan, destination, result, status, step)
+            else:
+                _remove(plan, destination, batch, result, status, step)
         placed = _copy(plan, decision, source_root, destination, batch, engine, control, pump, list_path,
                        bandwidth_limit, result, step)
         if result.cancelled is None:
@@ -294,6 +304,45 @@ def _remove(plan, destination, batch, result, status, step) -> None:
         result.moved_to_versions += 1
         result.removals_done += 1
         status.done["moved_to_versions"] = result.moved_to_versions
+
+
+def _delete(plan, destination, result, status, step) -> None:
+    """The removals deleted permanently: destination-only folders whole, then the files
+    outside them. A folder or file gone meanwhile is passed over; one that could not be
+    deleted, whole or in part, is reported once — a folder's files counted as deleted but for
+    those still in it — and what is left of it the next run moves into versions like anything
+    else the source does not hold."""
+    status.phase = Phase.DELETING
+    counts = _files_under(plan)
+    gone: Set[str] = set()
+    for folder in plan.deleted_dirs:
+        step()
+        if destination.remove_empty_tree(folder):
+            gone.add(path_key(folder))
+            continue
+        gone.add(path_key(folder))                    # its files are counted here, never one by one
+        planned = counts.get(folder, 0)
+        problem = destination.delete_tree(folder)
+        left = destination.measure(folder)[0] if problem is not None and destination.exists(folder) else 0
+        if left:
+            result.errors.append(f"{folder}: {counted(left, 'file')} could not be deleted: {problem}")
+        result.deleted_permanently += max(0, planned - left)
+        result.removals_done += max(0, planned - left)
+        status.done["deleted_permanently"] = result.deleted_permanently
+    for entry in plan.deleted:
+        if any(p in gone for p in parent_keys(entry.key)):
+            continue
+        step()
+        try:
+            destination.remove_file(entry.path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            result.errors.append(f"{entry.path}: could not be deleted: {exc.strerror or exc}")
+            continue
+        result.deleted_permanently += 1
+        result.removals_done += 1
+        status.done["deleted_permanently"] = result.deleted_permanently
 
 
 def _copy(plan, decision, source_root, destination, batch, engine, control, pump, list_path,

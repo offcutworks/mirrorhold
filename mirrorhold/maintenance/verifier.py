@@ -475,7 +475,8 @@ class _Verifier:
         """The remote folder's storage through a session opened now; VerifyError, with why,
         when the configuration cannot be opened or the folder cannot be reached."""
         self._close_remote()
-        self.remotes = reach(self.preferences, self.store.path, [remote])
+        self.remotes = reach(self.preferences, self.store.path, [remote],
+                             asking=self.control.asking())
         setup = self.remotes.setup
         if setup.state is not SetupState.READY:
             raise VerifyError(setup.reason)

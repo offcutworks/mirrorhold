@@ -3,7 +3,12 @@
 A preview writes one ticket per job (a newer preview replaces it) naming, for each
 pair it planned, whether that pair's run is its first, which files the plan would
 move into versions and — for a first run onto a destination that already holds what
-the source does not — what the user chose to do with that (``Content``).
+the source does not — what the user chose to do with that (``Content``) — and, for a first
+run that takes over a folder another job's marker names, that marker (``takes_over``): the
+run replaces it only while the folder still carries it. ``takes_over`` is written only for
+such a pair, and ``delete`` only for a first run confirmed to delete permanently, so every
+other ticket reads as before; a copy of the tool that does not know the key or the choice
+refuses a ticket holding it as one it cannot read, and runs nothing by it.
 ``run --confirm <ticket>`` hands the ticket to the run, which re-lists and re-plans by
 that choice and lets the gate grant exactly the removals the ticket names: a removal
 that appeared since the preview is judged afresh, never confirmed by accident. The
@@ -18,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, FrozenSet, Optional
+from typing import Dict, FrozenSet, Optional, Tuple
 
 from .. import exchange
 from ..contract_errors import ContractError, require_keys
@@ -38,6 +43,12 @@ class Content(str, Enum):
 
     LEAVE = "leave"     # left where it is, now and by every later run: the destination is shared
     MOVE = "move"       # moved into versions: the destination becomes the job's whole
+    DELETE = "delete"   # deleted permanently before anything is copied: the destination becomes the job's whole
+
+    @property
+    def whole(self) -> bool:
+        """Whether a first run confirmed by this choice makes the destination the job's whole."""
+        return self is not Content.LEAVE
 
 
 @dataclass(frozen=True)
@@ -45,6 +56,16 @@ class PairConfirmation:
     first_run: bool
     removals: FrozenSet[str]
     content: Optional[Content] = None    # a first run's choice over what the destination already held
+    takes_over: Optional[Tuple[str, str]] = None   # the (job, marker identity) of the marker a first run replaces
+
+
+def _takes_over(value, where: str) -> Optional[Tuple[str, str]]:
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or not isinstance(value.get("job_id"), str)
+            or not isinstance(value.get("marker_id"), str)):
+        raise ContractError(where, "expected an object naming a job_id and a marker_id")
+    return value["job_id"], value["marker_id"]
 
 
 @dataclass(frozen=True)
@@ -58,7 +79,9 @@ class Ticket:
         return {"format": TICKET_FORMAT, "schema_version": TICKET_SCHEMA, "ticket_id": self.ticket_id,
                 "job_id": self.job_id, "created": self.created,
                 "pairs": {m: {"first_run": c.first_run, "removals": sorted(c.removals),
-                              "content": c.content.value if c.content is not None else None}
+                              "content": c.content.value if c.content is not None else None,
+                              **({"takes_over": {"job_id": c.takes_over[0], "marker_id": c.takes_over[1]}}
+                                 if c.takes_over is not None else {})}
                           for m, c in self.pairs.items()}}
 
     @classmethod
@@ -68,12 +91,14 @@ class Ticket:
             raise ContractError("format", "not a confirmation ticket of this version")
         pairs = {}
         for marker, entry in doc["pairs"].items():
-            require_keys(entry, f"pairs.{marker}", ("first_run", "removals", "content"))
+            require_keys(entry, f"pairs.{marker}", ("first_run", "removals", "content")
+                         + (("takes_over",) if isinstance(entry, dict) and "takes_over" in entry else ()))
             try:
                 content = Content(entry["content"]) if entry["content"] is not None else None
             except ValueError:
                 raise ContractError(f"pairs.{marker}.content", f"not a choice: {entry['content']!r}") from None
-            pairs[marker] = PairConfirmation(bool(entry["first_run"]), frozenset(entry["removals"]), content)
+            pairs[marker] = PairConfirmation(bool(entry["first_run"]), frozenset(entry["removals"]), content,
+                                             _takes_over(entry.get("takes_over"), f"pairs.{marker}.takes_over"))
         return cls(doc["ticket_id"], doc["job_id"], doc["created"], pairs)
 
 

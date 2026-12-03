@@ -504,7 +504,8 @@ class StreakTest(unittest.TestCase):
         self.assertEqual(RunRecord.from_document(record.to_document()), record)
         old = record.to_document()
         del old["source_read"], old["not_backed_up"], old["versions_cleaned"], old["space"], old["encrypted"]
-        del old["done"]["files_identical"], old["done"]["bytes_identical"]
+        del old["done"]["files_identical"], old["done"]["bytes_identical"], old["done"]["deleted_permanently"]
+        del old["planned"]["to_delete_permanently"]
         old["schema_version"] = 1
         decoded = RunRecord.from_document(old)
         self.assertEqual((decoded.source_read, decoded.not_backed_up), (None, ()))

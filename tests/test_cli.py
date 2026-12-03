@@ -802,6 +802,76 @@ class LeaveCommandTest(TempDirTest):
         self.assertEqual(self.cli("run", "Work", "--confirm", ticket)[0], EXIT_OK)
         self.assertFalse((self.vol_e / "Work" / "Windows").exists())
 
+    def test_the_preview_deletes_what_the_folder_holds_only_when_asked_and_confirmed(self):
+        self.put(self.vol_d / "Work" / "Photos" / "a.jpg", "a")
+        self.put(self.vol_e / "Work" / "Windows" / "kernel.dll", "the operating system")
+        self.put(self.vol_e / "Work" / "Photos" / "old.jpg", "an old photo")
+        self.assertEqual(self.add("Work", self.vol_d / "Work", self.vol_e / "Work")[0], EXIT_OK)
+        code, out, _ = self.cli("preview", "Work")
+        self.assertIn("    or preview with --delete to delete it permanently before anything is copied, which frees its "
+                      "space and cannot be undone", out)
+        self.assertNotIn("deleted permanently", out)
+        code, out, _ = self.cli("preview", "Work", "--delete")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("what is already there and not in the source: deleted permanently before anything is copied - it "
+                      "cannot be recovered, by this tool or from versions", out)
+        self.assertIn("deleted permanently: 2 not in the source; into versions: 0 overwritten", out)
+        ticket = re.search(r"^ticket ([0-9a-f]+)$", out, re.M).group(1)
+        self.assertEqual(self.cli("run", "Work", "--confirm", ticket)[0], EXIT_OK)
+        self.assertFalse((self.vol_e / "Work" / "Windows").exists())
+        self.assertFalse((self.vol_e / "Work" / "Photos" / "old.jpg").exists())
+        self.assertTrue((self.vol_e / "Work" / "Photos" / "a.jpg").is_file())
+        self.assertFalse((self.vol_e / "Work" / ".mirrorhold" / "versions").exists(), "nothing moved into versions")
+        self.assertIn(", 2 not in the source deleted permanently", self.cli("history", "Work")[1])
+
+    def test_moving_and_deleting_are_one_answer(self):
+        self.assertEqual(self.add("Work", self.vol_d / "Work", self.vol_e / "Work")[0], EXIT_OK)
+        self.assertEqual(self.cli("preview", "Work", "--move", "--delete")[0], EXIT_USAGE)
+
+    def test_deleting_is_not_offered_where_moving_is_not(self):
+        self.put(self.vol_d / "Work" / "a.txt", "a")
+        self.put(self.vol_e / "Work" / "Inner" / "data.txt", "another job's source")
+        self.assertEqual(self.add("Work", self.vol_d / "Work", self.vol_e / "Work")[0], EXIT_OK)
+        self.assertEqual(self.add("Inner", self.vol_e / "Work" / "Inner", self.vol_d / "InnerCopy")[0], EXIT_OK)
+        code, out, _ = self.cli("preview", "Work", "--delete")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("left where it is - moving it is not offered here: ", out)
+        self.assertIn("    deleting it permanently is not offered either", out)
+        ticket = re.search(r"^ticket ([0-9a-f]+)$", out, re.M).group(1)
+        self.assertEqual(self.cli("run", "Work", "--confirm", ticket)[0], EXIT_OK)
+        self.assertTrue((self.vol_e / "Work" / "Inner" / "data.txt").is_file())
+
+    def test_a_folder_another_job_left_is_taken_over_through_the_preview(self):
+        self.put(self.vol_d / "Work" / "Photos" / "a.jpg", "a")
+        self.put(self.vol_e / "Work" / "old.jpg", "the other job's")
+        write_marker(self.vol_e / "Work", Marker("f" * 32, "e" * 32))
+        self.assertEqual(self.add("Work", self.vol_d / "Work", self.vol_e / "Work")[0], EXIT_OK)
+        code, out, _ = self.cli("preview", "Work")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("(marker-mismatch) - this folder belongs to another job or another destination", out)
+        self.assertRegex(out, r"to take this folder over for this job: mirrorhold preview [0-9a-f]{8} --dest 1 "
+                              r"--take-over")
+        self.assertIsNone(re.search(r"^ticket ", out, re.M))
+        code, out, _ = self.cli("preview", "Work", "--take-over")
+        self.assertEqual(code, EXIT_OK, out)
+        self.assertIn("taking over a folder that was the destination of another job (ffffffff), not in this job file",
+                      out)
+        ticket = re.search(r"^ticket ([0-9a-f]+)$", out, re.M).group(1)
+        self.assertEqual(self.cli("run", "Work", "--confirm", ticket)[0], EXIT_OK)
+        self.assertTrue((self.vol_e / "Work" / "Photos" / "a.jpg").is_file())
+        self.assertTrue((self.vol_e / "Work" / "old.jpg").is_file())
+        self.assertNotIn("marker-mismatch", self.cli("preview", "Work")[1])
+
+    def test_no_take_over_is_suggested_for_a_folder_a_job_in_the_job_file_has(self):
+        self.put(self.vol_d / "Work" / "a.txt", "a")
+        self.assertEqual(self.add("Work", self.vol_d / "Work", self.vol_e / "Work")[0], EXIT_OK)
+        self.assertEqual(self.add("Other", self.vol_d / "Work", self.vol_e / "Other")[0], EXIT_OK)
+        other = next(j for j in ConfigStore(self.store_path).load().contents.jobs if j.name == "Other")
+        write_marker(self.vol_e / "Work", Marker(other.job_id, other.destinations[0].marker_id))
+        code, out, _ = self.cli("preview", "Work")
+        self.assertIn('it cannot be taken over: the job "Other" in this job file has it as a destination', out)
+        self.assertNotIn("--take-over", out)
+
     def test_moving_is_not_offered_where_another_jobs_source_lies(self):
         self.put(self.vol_d / "Work" / "a.txt", "a")
         self.put(self.vol_e / "Work" / "Inner" / "data.txt", "another job's source")

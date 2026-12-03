@@ -11,9 +11,12 @@ Structure
                      one.
     confirmation.py  Tickets: a preview's plan, confirmed by the user, carried to a run,
                      with a first run's choice over what its destination already held
-                     (Content: leave it where it is, or move it into versions).
+                     (Content: leave it where it is, move it into versions, or delete
+                     it permanently before anything is copied) and,
+                     for a folder taken over, the other job's marker it replaces.
     apply.py         apply_pair(): the only code that changes a destination — the
-                     engine's leftovers, renames, moves into the versions batch, each
+                     engine's leftovers, renames, moves into the versions batch (a
+                     confirmed first run's permanent deletions instead), each
                      changed file opened before the copy, the engine's copy of an
                      explicit list (files it finds identical only dated, files it
                      passes over recorded as skipped), folders.
@@ -32,10 +35,13 @@ Structure
                      (RunCancelled); a preview measures the
                      cleanup without making it, reports its progress and can be
                      cancelled through its progress callback. A first run onto what
-                     the source does not hold is previewed both ways (Alternative),
-                     ticket_for() confirming the other; a shared destination is run
-                     on its job's part, its record written before anything is
+                     the source does not hold is previewed all three ways
+                     (Alternative), ticket_for() confirming another; a shared
+                     destination is run on its job's part, its record written before anything is
                      applied; protected_folders(): what no run moves or writes into.
+                     A folder another job's marker names is taken over only through
+                     a preview asked to (take_over) and the run its ticket confirms,
+                     never while a job in the job file has it as a destination.
     put_back.py      put_back(): a preview's removals that reappeared after being moved
                      into the destination's newest versions batch, read from that batch
                      alone; they move into versions again like any other removal.

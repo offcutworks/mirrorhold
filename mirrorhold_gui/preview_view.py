@@ -3,12 +3,14 @@
 While the preview works it shows where it is, with *Cancel*; then how the run will read
 the source and, per destination, what a run would do (``preview_model.summarise``) and
 the run buttons that apply. A preview opened for some of the job's destinations shows
-those alone, and its run buttons run those alone. A first run into a folder that already
-holds what the source does not shows its two answers as a choice, the destination's
-quantities following the answer chosen. A run button starts
-the run as a core process of its own, with the ticket for the answers given
-(``preview_model.ticket_to_run``), and closes the window; nothing here copies, moves or
-deletes anything.
+those alone, and its run buttons run those alone; one opened to take a folder over plans a
+folder another job's marker names as this job's first run there. A first run into a folder that already
+holds what the source does not shows its three answers as a choice, the destination's
+first line, quantities and the run buttons following the answer chosen
+(``preview_model.with_choices``). A run button starts the run as a core process of its own,
+with the ticket for the answers given (``preview_model.ticket_to_run``) — an answer to
+delete permanently asked once more first, No the default — and closes the window; nothing
+here copies, moves or deletes anything.
 """
 from __future__ import annotations
 
@@ -26,8 +28,8 @@ from .common_view import (PAD, ListWindow, ScrollFrame, em, grow_to_content, mod
                           tone_style)
 from .formatting import count, files
 from .jobs_model import Tone, describe_folder
-from .preview_model import (SHOWN_FOLDERS, PairSummary, PreviewSummary, PreviewWorker, WorkerState, progress_words,
-                            summarise, ticket_to_run)
+from .preview_model import (SHOWN_FOLDERS, PairSummary, PreviewSummary, PreviewWorker, WorkerState, deletion_warning,
+                            progress_words, summarise, ticket_to_run, with_choices)
 from .session import GuiSession, NotStarted
 
 _POLL_MS = 200
@@ -40,16 +42,21 @@ class PreviewWindow:
     def __init__(self, parent: tk.Misc, session: GuiSession, job_id: str, *,
                  destinations: Optional[Sequence[str]] = None,
                  volumes: Callable[[], Sequence[VolumeInfo]] = lambda: (),
-                 on_started: Callable[[], None] = lambda: None, worker: Optional[PreviewWorker] = None):
-        """``destinations``: the markers of the destinations previewed and run, None for every one."""
+                 on_started: Callable[[], None] = lambda: None, worker: Optional[PreviewWorker] = None,
+                 take_over: bool = False):
+        """``destinations``: the markers of the destinations previewed and run, None for every one.
+        ``take_over``: a folder another job's marker names is previewed as this job's first run."""
         self.parent = parent
         self.session = session
         self.job = session.contents.job(job_id)
         self.destinations = tuple(destinations) if destinations is not None else None
         self.volumes = volumes
         self.on_started = on_started
-        self.summary: Optional[PreviewSummary] = None
+        self.summary: Optional[PreviewSummary] = None   # as the preview planned it
+        self.shown: Optional[PreviewSummary] = None     # as the answers chosen show it
         self.choices: Dict[int, tk.StringVar] = {}    # destination index -> the answer chosen
+        self.headlines: Dict[int, ttk.Label] = {}     # destination index -> its first line
+        self.button_row: Optional[ttk.Frame] = None
         w = self.window = tk.Toplevel(parent)
         numbers = [str(n) for n, d in enumerate(self.job.destinations, 1) if d.marker_id in (self.destinations or ())]
         w.title(f"Preview: {self.job.name}" + (f" -> {', '.join(numbers)}" if numbers else ""))
@@ -57,7 +64,8 @@ class PreviewWindow:
         w.rowconfigure(0, weight=1)
         w.protocol("WM_DELETE_WINDOW", self._close)
         w.bind("<Escape>", lambda e: self._close())
-        self.worker = (worker or PreviewWorker(session, job_id, destinations=self.destinations)).start()
+        self.worker = (worker or PreviewWorker(session, job_id, destinations=self.destinations,
+                                               take_over=take_over)).start()
         self._build_working()
         size_to_content(w, min_width=em(w, 18), parent=parent)
         modal(w, parent)
@@ -102,7 +110,7 @@ class PreviewWindow:
             messagebox.showerror("Preview", f"The preview could not be made: {self.worker.error}", parent=self.window)
             self.window.destroy()
         elif state is WorkerState.DONE:
-            self.summary = summarise(self.worker.result)
+            self.summary = self.shown = summarise(self.worker.result)
             self.working.destroy()
             self._build_result()
         else:
@@ -134,7 +142,7 @@ class PreviewWindow:
         scroll.body.columnconfigure(0, weight=1)
         for i, pair in enumerate(summary.pairs):
             self._pair_box(scroll.body, pair).grid(row=i, column=0, sticky="ew", pady=(0, PAD))
-        self._buttons(outer).grid(row=2, column=0, sticky="ew", pady=(PAD, 0))
+        self._place_buttons(outer)
         body_height = scroll.requested_height()
         scroll.canvas.configure(height=min(body_height, int(w.winfo_screenheight() * 0.6)),
                                 width=scroll.body.winfo_reqwidth())
@@ -144,8 +152,9 @@ class PreviewWindow:
     def _pair_box(self, parent, pair: PairSummary) -> ttk.LabelFrame:
         box = ttk.LabelFrame(parent, text=pair.title, padding=PAD)
         box.columnconfigure(0, weight=1)
-        ttk.Label(box, text=pair.headline, wraplength=em(box, 30), justify="left",
-                  style=tone_style(pair.tone, headline=True)).grid(row=0, column=0, sticky="w")
+        headline = self.headlines[pair.index] = ttk.Label(box, text=pair.headline, wraplength=em(box, 30),
+                                                          justify="left", style=tone_style(pair.tone, headline=True))
+        headline.grid(row=0, column=0, sticky="w")
         body = ttk.Frame(box)
         body.grid(row=2, column=0, sticky="ew")
         if pair.choices:
@@ -171,12 +180,18 @@ class PreviewWindow:
                 row += 1
         return frame
 
+    def _answers(self) -> Dict[int, Content]:
+        return {index: Content(choice.get()) for index, choice in self.choices.items()}
+
     def _chosen(self, pair: PairSummary, body: ttk.Frame):
-        chosen = self.choices[pair.index].get()
-        option = next(o for o in pair.choices if o.content.value == chosen)
+        self.shown = with_choices(self.worker.result, self.summary, self._answers())
+        now = next(p for p in self.shown.pairs if p.index == pair.index)
+        self.headlines[pair.index].configure(text=now.headline, style=tone_style(now.tone, headline=True))
         for child in body.winfo_children():
             child.destroy()
-        self._pair_body(body, option.pair)
+        self._pair_body(body, now)
+        self._place_buttons(self.button_row.master)
+        grow_to_content(self.window)
 
     def _pair_body(self, box, pair: PairSummary):
         """What a run would do at the destination: its quantities, time and removals by folder,
@@ -199,7 +214,7 @@ class PreviewWindow:
                                                                                 sticky="w")
             row += 1
         if pair.groups:
-            row = self._folder_groups(box, row, pair, "Into versions", pair.groups, pair.hidden_groups)
+            row = self._folder_groups(box, row, pair, pair.removals_heading, pair.groups, pair.hidden_groups)
         if pair.back_groups:
             row = self._folder_groups(box, row, pair, "Into versions again", pair.back_groups,
                                       pair.hidden_back_groups, pair.back_line)
@@ -235,8 +250,16 @@ class PreviewWindow:
             row=row, column=4, sticky="e")
         return row + 1
 
+    def _place_buttons(self, outer) -> None:
+        """The run buttons for the answers chosen, in place of those shown before."""
+        if self.button_row is not None:
+            self.button_row.destroy()
+        self.button_row = self._buttons(outer)
+        self.button_row.grid(row=2, column=0, sticky="ew", pady=(PAD, 0))
+
     def _buttons(self, outer) -> ttk.Frame:
-        actions = self.summary.actions
+        actions = self.shown.actions
+        self.window.unbind("<Return>")
         frame = ttk.Frame(outer)
         frame.columnconfigure(0, weight=1)
         note = actions.blocked
@@ -279,9 +302,12 @@ class PreviewWindow:
     def _run(self, *, confirm: bool):
         ticket = None
         if confirm:
-            chosen = {index: Content(choice.get()) for index, choice in self.choices.items()}
+            warning = deletion_warning(self.shown, self.job.name)
+            if warning and not messagebox.askyesno("Delete permanently", warning, icon="warning", default="no",
+                                                   parent=self.window):
+                return
             try:
-                ticket = ticket_to_run(self.session, self.worker.result, self.summary, chosen)
+                ticket = ticket_to_run(self.session, self.worker.result, self.summary, self._answers())
             except (RunError, OSError) as exc:
                 messagebox.showerror("Preview", f"The run could not be confirmed: {exc}", parent=self.window)
                 return

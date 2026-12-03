@@ -22,14 +22,25 @@ whole preview, which run buttons apply. Confirming applies exactly what the prev
 listed: the run started with its ticket re-lists, and any removal not in the ticket is
 held again.
 
-A first run into a folder that already holds what the source does not offers two
-answers (``PairSummary.choices``), each with the destination as it would run by it:
-leave that where it is — the preview's own choice — or move it into versions, which is
-shown but not offered where the folder holds one the core protects (``withheld``). When
-the user answers otherwise than the preview did, ``ticket_to_run`` has the core write the
-ticket that confirms the answer (``runner.ticket_for``); the run is started as always.
+A first run into a folder that already holds what the source does not offers three
+answers (``PairSummary.choices``), each with the destination as it would run by it, its
+first line included: leave that where it is — the preview's own choice — move it into
+versions, or delete it permanently before anything is copied, which frees its space; the
+last two are shown but not offered where the folder holds one the core protects
+(``withheld``). ``with_choices`` gives the preview as the answers chosen show it, the run
+buttons included, since deleting may run where the other answers cannot. When the user
+answers otherwise than the preview did, ``ticket_to_run`` has the core write the ticket
+that confirms the answer (``runner.ticket_for``); the run is started as always, once a
+deletion is confirmed once more (``deletion_warning``).
+Where an answer cannot run — too little space, or a file too large for FAT32 — the
+destination's first line says why before what the folder holds; for space, that leaving or
+moving frees none, and what deleting would free.
 A shared destination whose record was lost is shown as such a first run with leaving its
-only answer, moving shown but not offered: confirming it makes the record again.
+only answer, moving and deleting shown but not offered: confirming it makes the record again.
+A preview asked to take over a folder another job's marker names (``PreviewWorker``'s
+``take_over``) shows it as such a first run, its first line saying first that the folder
+was another job's and what confirming makes of it (``TAKE_OVER_LINE``); one the core
+refuses to take over says why it cannot run.
 
 Changed files of the same size on both sides are compared first; those found identical
 only have their date updated and keep their copy, which the quantities and an adoption's
@@ -61,7 +72,7 @@ from mirrorhold.jobs.validation import REMOTE_UNREACHABLE
 from mirrorhold.planning.estimate import Estimate, MiB
 from mirrorhold.planning.plan import PairPlan, left_out
 from mirrorhold.planning.sharing import Sharing
-from mirrorhold.records.record import Outcome
+from mirrorhold.records.record import MARKER_MISMATCH, Outcome
 from mirrorhold.records.status import Phase
 from mirrorhold.run.confirmation import Content
 from mirrorhold.run.gate import GateDecision, Hold, Stop, Verdict, share_words
@@ -99,10 +110,13 @@ class PreviewWorker:
     one. The window polls ``state`` and ``progress``."""
 
     def __init__(self, session: GuiSession, job_id: str, *, destinations: Optional[Sequence[str]] = None,
-                 preview: Callable[..., JobPreview] = preview_job):
+                 take_over: bool = False, preview: Callable[..., JobPreview] = preview_job):
+        """``take_over``: plan a folder another job's marker names as this job's first run
+        there (``runner.preview_job``)."""
         self.session = session
         self.job_id = job_id
         self.destinations = tuple(destinations) if destinations is not None else None
+        self.take_over = take_over
         self._preview = preview
         self._cancel = threading.Event()
         self.state = WorkerState.WORKING
@@ -132,7 +146,7 @@ class PreviewWorker:
                 self.session.check_chosen(self.job_id, self.destinations)
             self.result = self._preview(self.session.store, self.job_id, volume_source=self.session.volume_source(),
                                         sync_roots=self.session.sync_roots(), markers=self.destinations,
-                                        progress=self._report)
+                                        progress=self._report, take_over=self.take_over)
             self.state = WorkerState.DONE
         except PreviewCancelled:
             self.state = WorkerState.CANCELLED
@@ -223,6 +237,8 @@ class PairSummary:
     notices: Tuple[str, ...] = ()        # the job's notices beside this destination, to read before confirming
     back_groups: Tuple[FolderGroup, ...] = ()   # the removals that reappeared after being moved into versions
     back_line: str = ""                  # when those were moved, and what may have put them back
+    removals_heading: str = "Into versions"     # what ``groups`` lists, as its heading names it
+    deletions: int = 0                   # the files a run by this answer deletes permanently
 
     @property
     def runs(self) -> bool:
@@ -284,16 +300,17 @@ def _title(item: PairPreview) -> str:
     return f"Destination {pair.index}" + (f" - {where}" if where else "")
 
 
-def _groups(plan: PairPlan, first_run: bool, back: FrozenSet[str] = frozenset()) \
+def _groups(plan: PairPlan, first_run: bool, back: FrozenSet[str] = frozenset(), deleting: bool = False) \
         -> Tuple[Tuple[FolderGroup, ...], Tuple[FolderGroup, ...]]:
     """The removals by folder: those that did not reappear, then those that reappeared after
     being moved into versions (``back``, their comparison keys), never in one group; at a
     first run, what the folder held that is not in the source, rather than what was deleted
-    at it. A folder the run moves into versions whole (``PairPlan.deleted_dirs``) is one
-    group of every file beneath it — split by whether its files reappeared, should only some
-    have, and then neither part reads as the whole folder; any other removal is grouped by
-    the folder that holds it."""
-    gone = "not in the source" if first_run else "deleted at the source"
+    at it — deleted permanently, where the run is to (``deleting``). A folder the run removes
+    whole (``PairPlan.deleted_dirs``) is one group of every file beneath it — split by
+    whether its files reappeared, should only some have, and then neither part reads as the
+    whole folder; any other removal is grouped by the folder that holds it."""
+    gone = ("not in the source; deleted permanently" if deleting else "not in the source") if first_run \
+        else "deleted at the source"
     moved = plan.moved_with_folders()
     by_folder: Dict[Tuple[str, bool], List[ListedFile]] = defaultdict(list)
     for entry in plan.deleted:
@@ -392,8 +409,10 @@ def _cannot_run(item: PairPreview) -> PairSummary:
         # A pair is resolved only after its source, so no resolution means the source was the one.
         which = "destination" if pair.resolution is not None else "source"
         text = f"two attached drives match this {which} (a cloned disk?)"
-    elif "marker-mismatch" in reasons:
+    elif MARKER_MISMATCH in reasons:
         text = "this folder belongs to another job"
+        if pair.take_over_refused:
+            text += f" and cannot be taken over: {pair.take_over_refused}"
     else:
         text = reason_words(reasons[0])
         if pair.detail:
@@ -435,29 +454,91 @@ REBUILD_NOTE = ("Files this job backed up here whose source copies are gone, if 
                 "they are from now on.")     # the lost record cannot tell whether there are any
 
 
-def _choice_headline(alternatives: Sequence[Alternative]) -> str:
+def _not_in_source(alternatives: Sequence[Alternative]) -> str:
+    """What the folder holds and the source does not: '2 files there are not in the source'."""
     left = next(a.sharing for a in alternatives if a.content is Content.LEAVE)
     n = left.left_files
-    what = f"{files(n)} there {agreeing(n, 'is', 'are')} not in the source" if n else \
+    return f"{files(n)} there {agreeing(n, 'is', 'are')} not in the source" if n else \
         "folders or links there are not in the source"
-    return f"FIRST RUN INTO A FOLDER THAT ALREADY HOLDS FILES OR FOLDERS - {what}. Choose what happens to them:"
+
+
+def _choice_headline(alternatives: Sequence[Alternative]) -> str:
+    return (f"FIRST RUN INTO A FOLDER THAT ALREADY HOLDS FILES OR FOLDERS - {_not_in_source(alternatives)}. "
+            "Choose what happens to them:")
+
+
+NO_SPACE_FREED = "Leaving them or moving them into versions keeps them on this drive: neither frees space."
+LEAVING_FREES_NO_SPACE = "Leaving them keeps them on this drive: it frees no space."
+MOVE_DETAIL = ("The folder becomes this job's alone: they move into versions now, and anything put there later moves "
+               "into versions at the next run.")
+DELETE_DETAIL = ("They are deleted before anything is copied, which frees their space, and cannot be recovered - not "
+                 "by this tool, nor from versions: choose this only for the right folder. The folder becomes this "
+                 "job's alone: anything put there later moves into versions at the next run.")
+SERVICE_MAY_KEEP = "The service may keep them (a trash or older versions), counted against its space, until it " \
+                   "removes them."
+_ANSWERS = {Content.LEAVE: "Leave them where they are", Content.MOVE: "Move them into versions",
+            Content.DELETE: "Delete them permanently"}
+
+
+def _stopped_first(stopped: PairSummary, decision: GateDecision, held: str, no_space: str = NO_SPACE_FREED) -> str:
+    """The first line of a first run into a folder holding what the source does not, which
+    cannot run by an answer that keeps what the folder holds (``decision``, which
+    ``stopped`` reads): why first — what the folder holds would otherwise hide it — then
+    ``held``; and since what is left or moved into versions stays on the drive, for space
+    that it frees none (``no_space``, naming the answers offered that keep it)."""
+    headline = f"{stopped.headline} {held}"
+    return headline + (f" {no_space}" if decision.stop is Stop.INSUFFICIENT_SPACE else "")
+
+
+def _deleting_words(item: PairPreview, deleting: Alternative) -> str:
+    """For a first run that cannot run for space by an answer keeping what the folder holds:
+    what deleting it permanently would free, and whether that is enough; "" where it frees
+    nothing that counts on a drive."""
+    decision = deleting.decision
+    if decision.verdict is not Verdict.STOP:
+        return f" Deleting them permanently frees {size(decision.freed)}: enough for this run."
+    if decision.stop is not Stop.INSUFFICIENT_SPACE:
+        return ""
+    if decision.freed:
+        return f" Deleting them permanently frees {size(decision.freed)}: not enough for this run."
+    if item.assessment.storage is not None and item.assessment.storage.may_keep_deleted:
+        return " Deleting them permanently may free none either: the service may keep them until it removes them."
+    return ""
 
 
 def _choice(item: PairPreview, alternative: Alternative, holds) -> Choice:
     pair = item.assessment
-    summary = _summary(item, alternative.plan, alternative.decision, alternative.sharing, holds)
-    if alternative.content is Content.LEAVE:
-        return Choice(Content.LEAVE, "Leave them where they are", LEAVE_DETAIL, True, summary)
+    content = alternative.content
+    summary = _summary(item, alternative.plan, alternative.decision, alternative.sharing, holds, content)
+    if content is Content.LEAVE:
+        return Choice(Content.LEAVE, _ANSWERS[content], LEAVE_DETAIL, True, summary)
     if pair.withheld:
-        return Choice(Content.MOVE, "Move them into versions - not offered:", f"{pair.withheld}.", False, summary)
-    return Choice(Content.MOVE, "Move them into versions",
-                  "The folder becomes this job's alone: they move into versions now, and anything put there later "
-                  "moves into versions at the next run.", True, summary)
+        return Choice(content, f"{_ANSWERS[content]} - not offered:", f"{pair.withheld}.", False, summary)
+    if content is Content.MOVE:
+        return Choice(content, _ANSWERS[content], MOVE_DETAIL, True, summary)
+    kept = f" {SERVICE_MAY_KEEP}" if pair.storage is not None and pair.storage.may_keep_deleted else ""
+    return Choice(content, _ANSWERS[content], DELETE_DETAIL + kept, True, summary)
+
+
+def _choice_line(item: PairPreview, alternative: Alternative, choice: Choice, deleting: Optional[Choice]) -> str:
+    """The first line of a first run offering a choice, as it reads with ``choice`` chosen:
+    the question, where that answer runs; where it cannot, why first — what the folder holds
+    would otherwise hide it — then what the folder holds and, for space, what each answer
+    frees (``deleting``: the deletion offered, or None)."""
+    alternatives = item.assessment.alternatives
+    if choice.pair.runs:
+        return _choice_headline(alternatives)
+    held = f"The folder already holds files or folders - {_not_in_source(alternatives)}."
+    if choice.content is Content.DELETE:
+        return f"{choice.pair.headline} {held}"
+    words = _deleting_words(item, next(a for a in alternatives if a.content is Content.DELETE)) \
+        if deleting is not None and alternative.decision.stop is Stop.INSUFFICIENT_SPACE else ""
+    return _stopped_first(choice.pair, alternative.decision, held) + words
 
 
 def _rebuild(item: PairPreview, holds) -> PairSummary:
     """A shared destination whose record was lost: leaving what it holds, its only answer,
-    makes the record again; moving is shown, not offered."""
+    makes the record again; moving and deleting are shown, not offered."""
     pair = item.assessment
     summary = _summary(item, pair.plan, pair.decision, pair.sharing, holds)
     n = pair.sharing.left_files if pair.sharing is not None else 0
@@ -465,13 +546,33 @@ def _rebuild(item: PairPreview, holds) -> PairSummary:
             " Folders or links there are not in the source." if pair.sharing is not None
             and pair.sharing.leaves_anything else "")
     leave = Choice(Content.LEAVE, "Leave them where they are", LEAVE_DETAIL + " " + REBUILD_NOTE, True, summary)
-    move = Choice(Content.MOVE, "Move them into versions - not offered:", f"{pair.withheld}.", False, summary)
-    return replace(summary, headline="THE RECORD OF WHAT THIS FOLDER KEEPS AS IT IS WAS LOST - its first run left "
-                                     f"what the folder held where it is.{what}",
-                   choices=(leave, move), content=Content.LEAVE)
+    move = Choice(Content.MOVE, f"{_ANSWERS[Content.MOVE]} - not offered:", f"{pair.withheld}.", False, summary)
+    delete = Choice(Content.DELETE, f"{_ANSWERS[Content.DELETE]} - not offered:", f"{pair.withheld}.", False, summary)
+    headline = (f"THE RECORD OF WHAT THIS FOLDER KEEPS AS IT IS WAS LOST - its first run left what the folder held "
+                f"where it is.{what}" if summary.runs else
+                _stopped_first(summary, pair.decision, "The record of what this folder keeps as it is was lost: its "
+                                                       f"first run left what the folder held where it is.{what}",
+                               LEAVING_FREES_NO_SPACE))
+    return replace(summary, headline=headline, choices=(leave, move, delete), content=Content.LEAVE)
+
+
+TAKE_OVER_LINE = ("THIS FOLDER WAS ANOTHER JOB'S - its marker names a job, or a destination, that is not in this job "
+                  "file: removed, or another computer's. Confirming makes it this job's: that job's versions and "
+                  "records stay here, and its versions become this job's, for its version cleanup like its own.")
 
 
 def summarise_pair(item: PairPreview, holds) -> PairSummary:
+    summary = _summarise_pair(item, holds)
+    if item.assessment.takeover is None:
+        return summary
+
+    def lead(pair: PairSummary) -> PairSummary:
+        return replace(pair, headline=f"{TAKE_OVER_LINE} {pair.headline}") if pair.runs else pair
+
+    return replace(lead(summary), choices=tuple(replace(c, pair=lead(c.pair)) for c in summary.choices))
+
+
+def _summarise_pair(item: PairPreview, holds) -> PairSummary:
     pair = item.assessment
     if pair.plan is None or pair.decision is None:
         return _cannot_run(item)
@@ -480,20 +581,25 @@ def summarise_pair(item: PairPreview, holds) -> PairSummary:
     if not pair.alternatives:
         return _summary(item, pair.plan, pair.decision, pair.sharing, holds)
     choices = tuple(_choice(item, alternative, holds) for alternative in pair.alternatives)
+    deleting = next((c for c in choices if c.content is Content.DELETE and c.offered), None)
+    choices = tuple(replace(c, pair=replace(c.pair, headline=_choice_line(item, a, c, deleting), content=c.content))
+                    for a, c in zip(pair.alternatives, choices))
     chosen = next(c for c in choices if c.content is pair.content)
-    return replace(chosen.pair, headline=_choice_headline(pair.alternatives), choices=choices, content=pair.content)
+    return replace(chosen.pair, choices=choices)
 
 
 def _summary(item: PairPreview, plan: PairPlan, decision: GateDecision, sharing: Optional[Sharing],
-             holds) -> PairSummary:
+             holds, content: Optional[Content] = None) -> PairSummary:
     """The destination as it would run by ``plan`` and ``decision``; ``sharing``: the job's
-    part of a shared destination, and what it leaves."""
+    part of a shared destination, and what it leaves; ``content``: a first run's answer,
+    when the summary is of one."""
     pair = item.assessment
     title = _title(item)
     remote = pair.destination.remote is not None
+    deleting = content is Content.DELETE
     lists: Dict[str, Tuple[ListedFile, ...]] = {}
     back = item.put_back.keys if item.put_back is not None else frozenset()
-    groups, back_groups = _groups(plan, pair.first_run, back)
+    groups, back_groups = _groups(plan, pair.first_run, back, deleting)
     lists["removals"] = tuple(f for g in groups + back_groups for f in g.files)
     lists["kept"] = tuple(ListedFile(e.path, "named so this tool cannot move it" if left_out(e.path) is not None
                                      else "beneath a source folder that could not be read", e.size)
@@ -512,7 +618,9 @@ def _summary(item: PairPreview, plan: PairPlan, decision: GateDecision, sharing:
                         f"{pair.resolution.volume.file_system}.")
         else:
             headline = (f"CANNOT RUN - needs {size(decision.bytes_needed)} with its margin; "
-                        f"{size(decision.free_bytes)} free.")
+                        f"{size(decision.free_bytes)} free"
+                        + (f", and deleting what the source does not hold frees {size(decision.freed)}."
+                           if decision.freed else "."))
         state, tone = PairState.CANNOT_RUN, Tone.PROBLEM
     elif decision.verdict is Verdict.AWAIT_CONFIRMATION:
         if decision.adoption:
@@ -554,10 +662,21 @@ def _summary(item: PairPreview, plan: PairPlan, decision: GateDecision, sharing:
         into = (f"{count(len(plan.deleted))} deleted at the source"
                 + (f" ({count(again)} of them {REAPPEARED})" if again else "")
                 + f", {count(len(plan.changed))} replaced by a newer version")
+    if deleting:
+        kept = "; the service may keep them until it removes them" if pair.storage.may_keep_deleted else ""
+        removed = [
+            Quantity("Deleted permanently", files(len(plan.deleted)), size(sum(e.size for e in plan.deleted)),
+                     f"not in the source: deleted before anything is copied, and not recoverable{kept}",
+                     "removals" if plan.removal_count else ""),
+            Quantity("Into versions", files(len(plan.changed)), "",
+                     f"{count(len(plan.changed))} replaced by the source's version")]
+    else:
+        removed = [Quantity("Into versions", files(plan.removal_count), "", into,
+                            "removals" if plan.removal_count else "")]
     quantities = [
         Quantity("To copy", files(plan.files_to_copy), size(plan.bytes_to_copy),
                  f"{count(len(plan.new))} new, {count(len(plan.changed))} changed{same_size}"),
-        Quantity("Into versions", files(plan.removal_count), "", into, "removals" if plan.removal_count else ""),
+        *removed,
         Quantity("Renamed", files(len(plan.renames)), "", "recognised; nothing copied again"),
     ]
     note = ""
@@ -595,7 +714,10 @@ def _summary(item: PairPreview, plan: PairPlan, decision: GateDecision, sharing:
     return PairSummary(pair.index, title, state, headline, tone, tuple(quantities),
                        _estimate_words(item.estimate, remote),
                        groups, lists, plan.removal_count, note, notices=tuple(_sentence(n) for n in item.notices),
-                       back_groups=back_groups, back_line=_back_line(item.put_back) if back_groups else "")
+                       back_groups=back_groups, back_line=_back_line(item.put_back) if back_groups else "",
+                       removals_heading=("Deleted permanently" + (", and replaced copies into versions"
+                                                                  if plan.changed else "")) if deleting
+                       else "Into versions", deletions=len(plan.deleted) if deleting else 0)
 
 
 def ticket_to_run(session: GuiSession, preview: JobPreview, summary: "PreviewSummary",
@@ -612,6 +734,34 @@ def ticket_to_run(session: GuiSession, preview: JobPreview, summary: "PreviewSum
     return ticket.ticket_id if ticket is not None else None
 
 
+def with_choices(preview: JobPreview, summary: PreviewSummary, chosen: Mapping[int, Content]) -> PreviewSummary:
+    """``summary`` — ``summarise``'s, as the preview planned it — as the answers ``chosen``
+    (destination index -> answer) show it: each first run offering a choice as it would run
+    by the offered answer chosen, and the run buttons that then apply."""
+    pairs, changed = [], False
+    for pair in summary.pairs:
+        option = next((c for c in pair.choices if c.content is chosen.get(pair.index) and c.offered), None)
+        if option is None or option.content is pair.content:
+            pairs.append(pair)
+            continue
+        changed = True
+        pairs.append(replace(option.pair, choices=pair.choices))
+    if not changed:
+        return summary
+    return replace(summary, pairs=tuple(pairs), actions=_actions(preview, tuple(pairs), True))
+
+
+def deletion_warning(summary: PreviewSummary, job_name: str) -> str:
+    """What a run confirming ``summary`` — as ``with_choices`` gives it — would delete
+    permanently, asked once more before it starts; "" where it deletes nothing."""
+    deleting = [p for p in summary.pairs if p.deletions and p.runs]
+    if not deleting:
+        return ""
+    where = "; ".join(f"{p.title}: {files(p.deletions)}" for p in deleting)
+    return (f"Delete permanently what the source of \"{job_name}\" does not hold? {where}. They are deleted before "
+            "anything is copied and cannot be recovered - not by this tool, nor from versions.")
+
+
 def summarise(preview: JobPreview) -> PreviewSummary:
     if preview.source is not None:
         where = describe_folder(preview.source)
@@ -623,6 +773,13 @@ def summarise(preview: JobPreview) -> PreviewSummary:
     else:
         source_line = f"Source - {preview.source_problem}" if preview.source_problem else "Source"
     pairs = tuple(summarise_pair(item, preview.job.holds) for item in preview.pairs)
+    return PreviewSummary(preview.job.job_id, source_line, pairs, _actions(preview, pairs, preview.ticket is not None),
+                          preview.ticket.ticket_id if preview.ticket else None, reading_words(preview))
+
+
+def _actions(preview: JobPreview, pairs: Sequence[PairSummary], ticketed: bool) -> Actions:
+    """The run buttons for ``pairs``; ``ticketed``: a ticket confirms them, or one is written
+    for the answers chosen."""
     review = any(p.needs_review for p in pairs)
     runnable = [p for p in pairs if p.runs]
     blocked = ""
@@ -636,11 +793,9 @@ def summarise(preview: JobPreview) -> PreviewSummary:
         else:
             blocked = "Nothing can run now: see each destination above."
     keep_held = review and any(p.state in (PairState.READY, PairState.HELD) for p in pairs)
-    actions = Actions(review=review, apply_all=review and bool(runnable) and preview.ticket is not None,
-                      keep_held=keep_held, run_now=(not review) and bool(runnable), blocked=blocked,
-                      first_run_waits=any(p.state in (PairState.FIRST_RUN, PairState.ADOPTION) for p in pairs))
-    return PreviewSummary(preview.job.job_id, source_line, pairs, actions,
-                          preview.ticket.ticket_id if preview.ticket else None, reading_words(preview))
+    return Actions(review=review, apply_all=review and bool(runnable) and ticketed,
+                   keep_held=keep_held, run_now=(not review) and bool(runnable), blocked=blocked,
+                   first_run_waits=any(p.state in (PairState.FIRST_RUN, PairState.ADOPTION) for p in pairs))
 
 
 def reading_words(preview: JobPreview) -> str:

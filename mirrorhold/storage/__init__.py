@@ -71,7 +71,8 @@ Caveats
   (``TreeListing.ambiguous``) and the run stops the pair rather than guess.
 - A service with a trash, or older versions, of its own may keep what is deleted there and
   count it against its space until it removes it (``may_keep_deleted``); the version cleanup
-  says so where it deletes there.
+  and a first run that deletes what the folder held say so where they delete there, and
+  count nothing freed.
 
 Design direction
 ----------------

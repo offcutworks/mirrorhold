@@ -7,7 +7,9 @@ where the password is remembered (``invocation.unlock_command``). ``open_session
 the engine with it, refusing at once, with why, when no configuration is named, the
 remembered password is missing, the engine cannot be used or the configuration cannot be
 opened, and tells each request the engine leaves unanswered to the process's diagnostic log
-(``records.diagnostics``). ``look`` asks the engine about one remote folder; ``reach`` does
+(``records.diagnostics``), asking it again as the caller's ``Asking`` says — once more at
+once unless a run, a verification or a repair asks for its own (``engine.remote.unattended``).
+``look`` asks the engine about one remote folder; ``reach`` does
 both and keeps the session open for a run or a preview, whose remote folders it then serves
 as storage (``Reached``), and ``gather`` does both for validation alone. ``folders`` lists
 the folders inside a remote's folder, and ``has_a_password`` and ``remember_password``
@@ -25,7 +27,7 @@ from typing import Iterable, Optional, Tuple
 
 from ..endpoints.endpoint import RemoteEndpoint
 from ..engine.rclone import Configuration, Engine, EngineError, RemoteRoot, open_engine
-from ..engine.remote import RemoteError, RemoteSession, unreachable
+from ..engine.remote import ASK_ONCE_MORE, Asking, RemoteError, RemoteSession, unreachable
 from ..invocation import unlock_command
 from ..jobs.model import Preferences, RemoteSettings, Unlock
 from ..locations import runtime_layout
@@ -70,16 +72,17 @@ def configuration_for(settings: RemoteSettings, store_path: Path, *, sealed: Opt
 
 
 def open_session(preferences: Preferences, store_path: Path, *, engine: Optional[Engine] = None,
-                 sealed: Optional[Path] = None) -> RemoteSession:
+                 sealed: Optional[Path] = None, asking: Asking = ASK_ONCE_MORE) -> RemoteSession:
     """A session on the configuration the preferences name, opened; RemoteSetupError, with
-    why, when it cannot be. ``sealed``: as ``configuration_for``."""
+    why, when it cannot be. ``sealed``: as ``configuration_for``; ``asking``: how a request
+    left unanswered is asked again."""
     configuration = configuration_for(preferences.remotes, store_path, sealed=sealed)
     try:
         engine = engine or open_engine(preferences.engine_path)
     except EngineError as exc:
         raise RemoteSetupError(SetupState.UNUSABLE, f"the sync engine cannot be used: {exc}") from None
     try:
-        return RemoteSession(engine, configuration, note=diagnostics.note)
+        return RemoteSession(engine, configuration, note=diagnostics.note, asking=asking)
     except RemoteError as exc:
         raise RemoteSetupError(SetupState.UNUSABLE, str(exc)) from None
 
@@ -206,11 +209,12 @@ class Reached:
 
 
 def reach(preferences: Preferences, store_path: Path, endpoints: Iterable[RemoteEndpoint], *,
-          engine: Optional[Engine] = None) -> Reached:
+          engine: Optional[Engine] = None, asking: Asking = ASK_ONCE_MORE) -> Reached:
     """The configuration's state and the facts of each of ``endpoints`` whose remote it
-    holds, through one session left open for the caller, who closes it."""
+    holds, through one session left open for the caller, who closes it. ``asking``: as
+    ``open_session``."""
     try:
-        session = open_session(preferences, store_path, engine=engine)
+        session = open_session(preferences, store_path, engine=engine, asking=asking)
     except RemoteSetupError as exc:
         return Reached(RemoteSetup(exc.state, exc.reason))
     try:
