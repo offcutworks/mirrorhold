@@ -119,6 +119,11 @@ two of its destinations — above all. Nothing was written there."""
 LEFT_BY_USER = "paused-or-stopping"
 """Recorded beside either of the two above when the user had paused the run or asked it to stop."""
 
+DRIVE_WENT_AWAY = "drive-went-away"
+"""The reason a pair is recorded with when the source's or the destination's drive went away
+while the run worked on it: absent, waiting, where the run had not begun writing the backup
+there; interrupted, the next run continuing, where it had (``run.runner``)."""
+
 NEVER_REACHED = (NEVER_BEGUN, "cancelled-while-waiting", "cancelled")
 """The reasons of a record of a destination the run never reached: it ended first, or a cancel
 came first. Nothing was written there, a marker included."""

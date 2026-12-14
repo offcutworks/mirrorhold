@@ -188,8 +188,9 @@ folder from it first.
 
 A backup folder can be a folder of an rclone *remote*: rclone's name for a cloud account, a
 bucket of an object store or a server, which you make with rclone itself. MirrorHold never
-signs in to a service and never makes or changes rclone's configuration; it hands rclone the
-configuration file you name, and rclone does the rest.
+signs in to a service, and changes rclone's configuration only when you ask it to make an
+encrypted remote (*Encrypt it*, below); otherwise it hands rclone the configuration file you
+name, and rclone does the rest.
 
 **Make a remote.** A release carries rclone in `vendor\rclone-v1.75.1-windows-amd64\`, and so
 does a copy run from source once rclone is fetched; any rclone of your own works as well. In
@@ -206,8 +207,10 @@ they need, in `%APPDATA%\rclone\rclone.conf`.
 **Name it in MirrorHold.** In *Preferences*, under *Remote destinations*, name that file as
 the *rclone configuration*; *Check* lists the remotes in it. Then, in a job, add a
 destination, choose *Folder of a remote*, choose the remote, and type a folder of it or
-browse to one. A folder that does not exist yet is made by the first backup. On the command
-line, `add --remote-dest REMOTE:FOLDER` does the same.
+browse to one. A folder that does not exist yet is made by the first backup. *Encrypt it*,
+ticked where the remote does not encrypt, makes an encrypted remote for the backups first
+(*Encrypt it*, below); untick it to back up to the remote as it is. On the command line,
+`add --remote-dest REMOTE:FOLDER` adds the folder as it is.
 
 **Which remotes.** A remote is accepted when its service keeps modification times to two
 seconds or finer and can move a file within itself, since every file a run would delete or
@@ -236,7 +239,8 @@ run
 .\rclone.exe config encryption set
 ```
 
-Automatic runs then need it unlocked without asking you. Choose one of these under *Remote
+or have MirrorHold lock it as it makes an encrypted remote (*Encrypt it*, below). Automatic
+runs then need it unlocked without asking you. Choose one of these under *Remote
 destinations*:
 
 - *Remember its password*: MirrorHold keeps the password sealed for your Windows account,
@@ -262,6 +266,56 @@ folders nest stay visible. Whether to encrypt is your choice. MirrorHold accepts
 that does not encrypt, and says so in the job's editor, in every preview and in the list of
 jobs.
 
+**Encrypt it.** MirrorHold can make the encrypted remote for you as you add the destination.
+Under *Folder of a remote*, once rclone has said whether the remote you chose encrypts,
+*Encrypt it* is ticked where it does not, and not offered where it does; where rclone cannot
+tell, it is offered unticked, with why. *Add...* with it ticked opens *Encrypt backups on
+REMOTE*: the new remote's name, `REMOTE-encrypted` unless you type another, and the folder of
+REMOTE it lies over, `MirrorHold` at its top unless you type another — a folder that holds
+nothing yet. The folder you typed under *Folder of a remote* is a folder of the new remote,
+and the backups go there: `REMOTE-encrypted:FOLDER`. The remote encrypts file and folder
+names as well as contents, and writes the names in an encoding that keeps them about as long
+as they were: OneDrive refuses a path longer than 400 characters, and rclone's default
+encoding makes every short name 26 characters long.
+
+Its two passwords are long and random, unless you type your own. A password you type, and
+the folder's name, may not hold a double quotation mark, a backslash or a typographic single
+quote: Windows PowerShell would pass such a character on to rclone changed. Once *Make it*
+has made the remote, the passwords are shown once, with the rclone command that makes the
+remote again, to copy or save: **keep them somewhere other than this computer.** Once the
+configuration is lost, the backups the remote encrypts cannot be read without them. That
+window closes once you tick *I have kept them somewhere else*, and the destination is added
+to the job.
+
+rclone keeps a remote's passwords in the configuration only obscured, so an encrypted remote
+is made only in a locked one. Where your configuration is not locked yet, the window locks it
+first: type its new password twice, and choose how automatic runs open it — *Remember its
+password* or *A command prints it*, as under *Remote destinations*. A configuration already
+locked stays as it is. Nothing is locked where the remote could not be made, and nothing is
+changed while a run, verification or repair is in progress that uses a remote, or has yet to
+say what it uses. The window ends its own engine before it changes the configuration; let any
+preview end first: an engine started before the configuration is locked keeps it as it read
+it, and could write it back unlocked as it renews a sign-in.
+
+A later encrypted backup to the same account needs no new remote: choose `REMOTE-encrypted`
+itself in the list of remotes, and type another folder of it. MirrorHold keeps no record of
+the remotes it makes.
+
+On the command line, in the release's folder,
+
+```
+runtime\python -m mirrorhold encrypt REMOTE --lock remembered
+```
+
+makes the remote: `REMOTE:FOLDER` names another folder for it to lie over, `--name` another
+name, and `--own-passwords` asks for your own passwords. `--lock remembered` asks for the
+new password of a configuration that is not locked yet and remembers it; `--lock command
+--lock-command PROGRAM ARG ...` locks it with what your command prints instead. Nothing is
+asked for where the remote could not be made. The passwords are printed once, to keep as
+above; then add a destination on a folder of the new remote, `--remote-dest
+REMOTE-encrypted:FOLDER`. Close MirrorHold's window, and let any preview end, before you run
+the command.
+
 **What differs from a backup drive.**
 
 - A remote is never attached: a job runs onto it when its source's drive is attached, on its
@@ -278,6 +332,18 @@ jobs.
   the file as it was sent; damage the service did not record is not seen.
 - A service that keeps deleted files in a trash frees no space at version cleanup until its
   trash is emptied; the cleanup's record says so.
+- OneDrive for Business and SharePoint keep an earlier version of a file, counted against your
+  storage, each time the file is moved or written over or its time is set: every file a
+  backup moved into its versions or renamed would keep two, each as large as itself. So
+  MirrorHold has rclone remove every earlier version the service keeps of each file it moves,
+  writes over or sets the time of there, whoever made them; the files themselves, and the
+  backup's versions folder, stay. It takes a few more requests for each file moved, and one
+  for each file uploaded. OneDrive Personal does not let rclone remove versions, so there they
+  stay; where a service keeps them all the same, the run's details say how many of the files
+  it moved or set the time of kept theirs. Versions an earlier MirrorHold left on
+  files no backup has touched since stay too; on OneDrive for Business and SharePoint,
+  `.\rclone.exe cleanup REMOTE:FOLDER` removes every earlier version of every file in that
+  folder, asking the service about each file, which on a large backup takes hours.
 
 ## Automatic runs
 
@@ -438,6 +504,10 @@ delete that folder too, and your backups stay on their drives.
 - Where you chose to have the rclone configuration's password remembered, it is sealed in
   `remote-password.dpapi`, beside your jobs. MirrorHold keeps nothing else of the
   configuration: not a copy, only its path.
+
+MirrorHold sends nothing to its maintainer and has no telemetry. The
+[privacy statement](https://github.com/offcutworks/mirrorhold/blob/main/PRIVACY.md) says what
+it keeps, what leaves your computer and to whom, and how to delete it.
 
 ## Command line
 

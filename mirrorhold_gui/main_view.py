@@ -35,12 +35,15 @@ switched off runs only when it is selected itself (``groups_model``) and never b
 itself. The list and the Runs and History tabs share the window across a divider with a
 visible grip (``common_view.DIVIDER_STYLE``) the user drags.
 
-As the window closes, which groups the user closed and the window's place — its size,
-position, whether it is maximised, and the divider — are kept in the job file's
-remembered state (``session.save_view_state``); ``show`` opens the window there, fitted
-to the monitors attached now (``window_model``), or at its content's size when nothing
-usable is remembered. The size a maximised or minimised window returns to is followed as
-it changes, since Tk reports only the size the window has now.
+Which groups and which jobs the user closed in the list, and the window's place — its
+size, position, whether it is maximised, and the divider — are kept in the job file's
+remembered state (``session.save_view_state``): each time a group or a job is opened or
+closed, so a window ended by a restart or a killed process loses none of it, and as the
+window closes. The list opens each group and job as remembered, and ``show`` opens the
+window at its remembered place, fitted to the monitors attached now (``window_model``),
+or at its content's size when nothing usable is remembered. The size a maximised or
+minimised window returns to is followed as it changes, since Tk reports only the size
+the window has now.
 
 The window never applies a run: *Run now* and a confirmed preview start a core process
 of their own (``session.start_run``) — of a job selected whole, or of the destinations
@@ -89,9 +92,9 @@ from .about_view import AboutWindow
 from .common_view import (DIVIDER_STYLE, PAD, choose, em, frame_size, set_enabled, size_to_content,
                           switch_images, tag_tones, work_areas)
 from .editor_view import EditorWindow
-from .groups_model import (NEW_GROUP_NOTE, Selection, collapsed_groups, delete_group_question, remove_jobs_question,
-                           keyboard_menu, reordered, run_several, switched, switching_on, verify_several,
-                           with_collapsed)
+from .groups_model import (NEW_GROUP_NOTE, Selection, closed_in_list, collapsed_groups, collapsed_jobs,
+                           delete_group_question, remove_jobs_question, keyboard_menu, reordered, run_several,
+                           switched, switching_on, verify_several, with_collapsed, with_collapsed_jobs)
 from .groups_view import ask_group_name
 from .history_model import JobHistory, empty_words, history_file_name, log_file_name, save_history
 from .history_view import HistoryPanel
@@ -130,6 +133,7 @@ class MainWindow:
         self.entries: Tuple[object, ...] = ()
         self._by_iid: Dict[str, object] = {}
         self._collapsed = collapsed_groups(session.contents.preferences.gui_state)
+        self._collapsed_jobs = collapsed_jobs(session.contents.preferences.gui_state)
         self._queue: "queue.Queue[Observation]" = queue.Queue()
         self._closing = False
         self._timers: Dict[str, str] = {}
@@ -413,7 +417,8 @@ class MainWindow:
     def _put_job(self, parent, position, row: JobRow, wanted: List[str]):
         wanted.append(row.iid)
         self._put(parent, position, row.iid, f" {row.name}      {row.source}",
-                  (row.drive, row.last_success, "", "", row.status), row.tone.value, open_=True,
+                  (row.drive, row.last_success, "", "", row.status), row.tone.value,
+                  open_=row.job_id not in self._collapsed_jobs,
                   image=self._switch_images[row.switch])
         for d_position, d in enumerate(row.destinations):
             wanted.append(d.iid)
@@ -570,12 +575,18 @@ class MainWindow:
         self.switch(rows, switching_on(rows))
         return "break"
 
-    def _double_click(self):
+    def _double_click(self) -> Optional[str]:
+        """A double-click edits the job selected alone, and reviews the destination selected
+        alone that waits for its review; "break" then, since the list's own double-click
+        would open or close the row too. Any other double-click is the list's own."""
         job, destination = self.selected()
         if destination is not None and (destination.needs_review or destination.take_over):
             self.review()
         elif job is not None and destination is None and self.session.writable:
             self.edit_job()
+        else:
+            return None
+        return "break"
 
     # --- actions -------------------------------------------------------------------------
 
@@ -627,10 +638,15 @@ class MainWindow:
         if job_row is None:
             return
         job = self.session.contents.job(job_row.job_id)
-        records = self.observation.records.get(job.job_id, ())
-        has_run = job_has_run(records) or any(d.marker is MarkerState.MATCH for d in job_row.destinations)
-        EditorWindow(self.root, self.session, self.observation.volumes, job=job, source_editable=not has_run,
-                     on_saved=self._after_change)
+        EditorWindow(self.root, self.session, self.observation.volumes, job=job,
+                     has_run=lambda: self._has_run(job.job_id), on_saved=self._after_change)
+
+    def _has_run(self, job_id: str) -> bool:
+        """Whether a run of the job may have written to a destination, as last observed: a
+        record says so, or a destination's marker already names the job."""
+        row = next((r for r in self.rows if r.job_id == job_id), None)
+        return (job_has_run(self.observation.records.get(job_id, ()))
+                or (row is not None and any(d.marker is MarkerState.MATCH for d in row.destinations)))
 
     def remove_job(self):
         selection = self.selection()
@@ -850,21 +866,30 @@ class MainWindow:
         return menu
 
     def _toggled(self, *, opened: bool):
-        """A group opened or closed in the list: remembered for the next window."""
-        entry = self._by_iid.get(self.tree.focus())
-        if isinstance(entry, GroupRow):
-            if opened:
-                self._collapsed.discard(entry.group_id)
-            else:
-                self._collapsed.add(entry.group_id)
+        """A group or a job opened or closed in the list: remembered at once for the next
+        window. Tk names the row as the focus and sends the event before it opens or closes
+        the row, so that row's new state is the event's."""
+        iid = self.tree.focus()
+        if isinstance(self._by_iid.get(iid), (GroupRow, JobRow)):
+            self._remember_view(toggled=(iid, opened))
 
-    def _remember_view(self):
-        """Keep which groups are closed, and the window's place, in the job file's
+    def _remember_view(self, toggled: Optional[Tuple[str, bool]] = None):
+        """Keep which groups and jobs are closed — as the list shows them, ``toggled``'s row
+        (iid, opened) as it is about to — and the window's place, in the job file's
         remembered state. A window that cannot save it — read-only, or the file changed
-        elsewhere — keeps nothing: it is a convenience, and closing must not stop on it."""
+        elsewhere — keeps nothing: it is a convenience, and neither a click nor closing
+        must stop on it."""
+
+        def is_open(iid: str) -> bool:
+            if toggled is not None and iid == toggled[0]:
+                return toggled[1]
+            return bool(self.tree.item(iid, "open"))
+
+        self._collapsed, self._collapsed_jobs = closed_in_list(self.entries, is_open)
         contents = self.session.contents
         state = dict(contents.preferences.gui_state)
         wanted = with_collapsed(state, self._collapsed & {g.group_id for g in contents.groups})
+        wanted = with_collapsed_jobs(wanted, self._collapsed_jobs & {j.job_id for j in contents.jobs})
         place = self.place()
         if place is not None:
             wanted = with_place(wanted, place)

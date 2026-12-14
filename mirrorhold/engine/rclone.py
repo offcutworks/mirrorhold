@@ -33,13 +33,17 @@ A run uses the engine for one thing on a drive: copying an explicit list of file
 versions itself; the engine copies the listed files, moving each destination file it
 replaces into the run's versions batch. A folder of a remote (``RemoteRoot``) takes the
 same copy, its batch on that remote, and its other files are reached through
-``engine.remote``. The measured behaviour this rests on:
+``engine.remote``; every start that changes a remote passes ``NO_SERVICE_VERSIONS``, so
+OneDrive for Business and SharePoint keep no earlier version of a file the engine moves,
+uploads or sets the time of. The measured behaviour this rests on:
 
 - ``copy --files-from-raw LIST --no-traverse`` lists neither side; it addresses each
   named file alone, so the core's own listing is the only one a run pays for. On a
   remote each such address is a request, two for each listed file (measured on loopback
   S3 and WebDAV servers), while without ``--no-traverse`` the engine lists only the
-  folders the list names: a copy onto a remote leaves the flag out.
+  folders the list names: a copy onto a remote leaves the flag out, and uploads
+  ``PARALLEL_REQUESTS`` files at once rather than the engine's default four, a small file's
+  upload being mostly the service's latency.
 - Under ``--files-from-raw`` a backup directory inside the destination is accepted
   without a filter rule (the list is the filter), and a replaced file moves into it.
 - ``--local-encoding None`` makes the engine take local names as they are. With its
@@ -123,6 +127,37 @@ PINNED_EXECUTABLE_SHA256 = "033eee51c9ad47c2de2624b6674d355274bcd6cf0027a5f85db4
 """The digest of ``rclone.exe`` inside that release file."""
 
 SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+PARALLEL_REQUESTS = 8
+"""Requests to a remote kept in flight at once wherever the work allows several: the files a
+copy onto a remote uploads (``--transfers``), the folders a listing asks for and the files a
+run moves (``engine.remote``, ``run.apply``). The engine's own figure for the requests it makes
+at once to look at a remote (its ``--checkers`` default). One request at a time waits out the
+service's latency for each — about 1.4 s apiece on a OneDrive remote (``run.apply``) — and on
+the development machine a OneDrive destination of tens of thousands of files took one and a
+half to two hours to list and uploaded about one and a half small files a second through the
+engine's default four transfers."""
+
+NO_SERVICE_VERSIONS = ("--onedrive-no-versions",)
+"""Options every start that changes a remote takes — a copy onto one, and a remote session.
+OneDrive for Business and SharePoint keep an earlier version of a file, as large as the file
+and counted against the account's storage, for every change made to it: the engine moves a
+file there by one request that moves it with its times and a second that sets its time again,
+so every file moved file by file — renamed, moved into versions or back — was left with two
+earlier versions (measured on a OneDrive for Business destination on the development machine),
+and a time set or an upload over a file leaves one more. With this option the engine, once it
+has set a file's time — the last step of every move — or uploaded it, asks the service for
+the file's versions and removes every one but the current, whoever made them (the engine's
+OneDrive backend, read in its v1.75.1 source): one request more for each file uploaded, and
+one more plus one for each earlier version for each file moved or whose time is set. A folder
+moved whole is one request on the folder, which leaves its files as they are. Every other kind
+of remote ignores the option, and an encrypted remote over OneDrive hands it to the OneDrive
+beneath. OneDrive Personal cannot remove versions (the engine's documentation): where it keeps
+one, the engine says it failed to remove it (``VERSIONS_KEPT``) — logged after a move or a
+time set, which still succeed, and returned after an upload, which is then complete."""
+
+VERSIONS_KEPT = "Failed to remove versions"
+"""The engine's words for a file whose earlier versions the service did not let it remove."""
 
 
 class EngineError(RuntimeError):
@@ -553,10 +588,36 @@ class TransferStats:
 
 
 @dataclass(frozen=True)
+class VersionsKept:
+    """The files whose earlier versions the service did not let the engine remove
+    (``NO_SERVICE_VERSIONS``), counted once each time the engine said so, with its words for
+    one of them; nothing else of the work they belong to failed."""
+
+    files: int = 0
+    reason: str = ""
+
+    def since(self, earlier: "VersionsKept") -> "VersionsKept":
+        """Those said after ``earlier`` was read off the same count."""
+        files = self.files - earlier.files
+        return VersionsKept(files, self.reason) if files > 0 else VersionsKept()
+
+
+def versions_kept_reason(said: str) -> Optional[str]:
+    """The service's reason in an engine line saying it could not remove a file's earlier
+    versions; None for any other line."""
+    _before, found, after = said.partition(VERSIONS_KEPT)
+    if not found:
+        return None
+    return after.lstrip(": ").strip() or "no reason given"
+
+
+@dataclass(frozen=True)
 class TransferReport:
     """What one transfer did, from the engine's per-file log. Paths are relative and
     backslash-separated. ``identical``: files found identical to their destination copy,
-    whose time alone was set, with their sizes as the caller gave them."""
+    whose time alone was set, with their sizes as the caller gave them. ``versions_kept``:
+    the files moved into the backup directory or whose time was set that kept the earlier
+    versions the service holds of them — each done all the same."""
 
     exit_code: int
     stop: StopKind
@@ -566,6 +627,7 @@ class TransferReport:
     errors: Tuple[str, ...] = ()                                # messages naming no file
     seconds: float = 0.0
     identical: Dict[str, int] = field(default_factory=dict)    # path -> bytes
+    versions_kept: VersionsKept = VersionsKept()
 
     @property
     def bytes_copied(self) -> int:
@@ -699,7 +761,8 @@ class Transfer:
         self.list_path.write_text("".join(engine_name(f) + "\n" for f in files), encoding="utf-8", newline="\n")
         self._control = RemoteControl()
         args = ["copy", str(source_root), str(destination_root), "--files-from-raw", str(self.list_path),
-                *(() if remote else ("--no-traverse",)), "--backup-dir", str(backup_dir),
+                *(("--transfers", str(PARALLEL_REQUESTS), *NO_SERVICE_VERSIONS) if remote else ("--no-traverse",)),
+                "--backup-dir", str(backup_dir),
                 "--local-encoding", LOCAL_ENCODING, "--use-json-log", "-v", "--stats", "0", "--rc"]
         if bandwidth_limit:
             args += ["--bwlimit", bandwidth_limit]
@@ -711,6 +774,7 @@ class Transfer:
         self._moved: List[str] = []
         self._failed: Dict[str, str] = {}
         self._errors: List[str] = []
+        self._versions_kept = VersionsKept()
         self._stop = StopKind.NONE
         self._suspended = False
         self._job = None
@@ -758,6 +822,11 @@ class Transfer:
                     self._identical_bytes += size
                     self._identical_count += 1
                 self._failed.pop(path, None)
+            elif message.startswith(VERSIONS_KEPT):
+                # said of a file moved into the backup directory, by its path there, or of one
+                # whose time was set; the move or the time stands, so the file has not failed
+                self._versions_kept = VersionsKept(self._versions_kept.files + 1,
+                                                   versions_kept_reason(message) or message)
             elif level == "error":
                 self._failed[path] = message
             return
@@ -888,7 +957,7 @@ class Transfer:
         self.close()
         return TransferReport(code, self._stop, dict(self._copied), tuple(self._moved), dict(self._failed),
                               tuple(self._errors), (self._ended or time.monotonic()) - self._started,
-                              dict(self._identical))
+                              dict(self._identical), self._versions_kept)
 
     def close(self) -> None:
         """Release the job object (ending the engine if it still runs) and remove the list

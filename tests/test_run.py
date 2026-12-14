@@ -14,6 +14,7 @@ source (read-only) with a store in a temporary folder.
 Volumes are temporary folders mapped as volumes (``support.volume``); nothing touches a
 real volume but through a temporary folder on the system drive."""
 import ctypes
+import errno
 import os
 import re
 import shutil
@@ -41,18 +42,19 @@ from mirrorhold.contract_errors import ContractError
 from mirrorhold.endpoints.marker import Marker, MarkerState, check_marker, marker_check, read_marker, write_marker
 from mirrorhold.endpoints.resolution import endpoint_from_path
 from mirrorhold.endpoints.shared import read_shared, shared_path
-from mirrorhold.endpoints.volumes import DriveKind, FixedVolumeSource, default_volume_source, drive_name, find_by_mount
+from mirrorhold.endpoints.volumes import (DriveKind, FixedVolumeSource, VolumeScan, default_volume_source, drive_name,
+                                         find_by_mount)
 from mirrorhold.engine.rclone import (IMMEDIATE_STOP_EXIT, Engine, EngineError, StopKind, TransferReport, TransferStats,
-                                      _Windows, open_engine)
+                                      VersionsKept, _Windows, open_engine)
 from mirrorhold.jobs.model import Activities, Destination, DriveTurns, HoldThresholds, Preferences, Triggers, new_job
 from mirrorhold.jobs.store import ConfigStore, LoadStatus, StoreContents
 from mirrorhold.locations import RuntimeLayout, runtime_layout
 from mirrorhold.maintenance.cleanup import batch_time
-from mirrorhold.planning.listing import Side, list_tree
-from mirrorhold.planning.plan import build_plan
+from mirrorhold.planning.listing import ListingError, Side, list_tree
+from mirrorhold.planning.plan import PairPlan, Rename, build_plan
 from mirrorhold.records import diagnostics
 from mirrorhold.records.admission import Claim, ClaimedDrive, WaitedFor
-from mirrorhold.records.record import Outcome, read_records, utc_now
+from mirrorhold.records.record import DRIVE_WENT_AWAY, Outcome, read_records, utc_now
 from mirrorhold.records.status import CancelMode, LiveStatus, Phase, StatusBoard, Wanted, observe_runs, request, run_next
 from mirrorhold.records import admission
 from mirrorhold.run import apply, runner
@@ -1314,6 +1316,59 @@ class RenameTest(RunCase):
         self.assertEqual(tree(self.dst), tree(self.src))
         self.assertEqual(folders(self.dst), folders(self.src))
 
+    def test_a_folder_moved_whole_at_the_source_moves_whole_in_one_rename(self):
+        self.seed({f"repo/old/f{i}.txt": "x" * (i + 1) for i in range(12)}
+                  | {"repo/old/sub/deep.txt": "d" * 40, "keep.txt": "k"})
+        (self.src / "repo/old/empty").mkdir()
+        self.assertEqual(self.only(self.run_now()).outcome, Outcome.COMPLETED)
+        (self.src / "archive").mkdir()
+        os.rename(self.src / "repo/old", self.src / "archive/new")
+        (self.src / "archive/new/added").mkdir()
+        moves = []
+        original = DriveStorage.move
+
+        def move(storage, old, new, **options):
+            moves.append((old, new))
+            return original(storage, old, new, **options)
+
+        with mock.patch.object(DriveStorage, "move", move):
+            record = self.only(self.run_now())
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        self.assertEqual((record.done["renamed"], record.done["files_copied"], record.done["moved_to_versions"]),
+                         (13, 0, 0))
+        self.assertEqual(moves, [("repo\\old", "archive\\new")], "one rename for the whole folder")
+        self.assertIsNone(record.versions_batch)
+        self.assertEqual(tree(self.dst), tree(self.src))
+        self.assertEqual(folders(self.dst), folders(self.src), "a folder new at the source below it made too")
+
+    def test_a_folder_that_cannot_move_whole_is_renamed_file_by_file_and_its_shell_removed(self):
+        self.seed({"old/a.txt": "a", "old/sub/b.txt": "bb", "keep.txt": "k"})
+        os.rename(self.src / "old", self.src / "new")
+        with mock.patch.object(DriveStorage, "moves_folders_whole", new_callable=mock.PropertyMock,
+                               return_value=False):
+            record = self.only(self.run_now())
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        self.assertEqual((record.done["renamed"], record.done["files_copied"]), (2, 0))
+        self.assertEqual(tree(self.dst), tree(self.src))
+        self.assertEqual(folders(self.dst), folders(self.src), "the emptied old folder is gone")
+
+    def test_a_file_gone_before_its_rename_makes_no_folder_for_its_new_place(self):
+        storage = DriveStorage(self.dst)
+        with self.assertRaises(FileNotFoundError):
+            storage.move("missing.txt", "deep\\new\\missing.txt", folder=False)
+        self.assertFalse((self.dst / "deep").exists())
+
+    def test_the_renaming_count_is_cleared_when_a_cancel_ends_the_step(self):
+        status = mock.Mock(examined=0, to_examine=0, done={})
+
+        def cancelled():
+            raise apply._Cancelled
+
+        plan = PairPlan(renames=(Rename("a.txt", "b.txt", 1),))
+        with self.assertRaises(apply._Cancelled):
+            apply._rename(plan, DriveStorage(self.dst), apply.ApplyResult(), status, cancelled)
+        self.assertEqual((status.examined, status.to_examine), (0, 0))
+
 
 # --- run control ------------------------------------------------------------------------
 
@@ -1410,6 +1465,136 @@ class UnexpectedFailureTest(RunCase):
         self.assertIn(f"run {result.run_id}: failed unexpectedly", text)
         self.assertIn("Traceback", text)
         self.assertEqual(observe_runs(self.layout), [])
+
+
+class Unplugging:
+    """A volume source whose drives can go away while a run works: a scan leaves out each
+    volume in ``away``."""
+
+    def __init__(self, *volumes):
+        self.volumes, self.away = volumes, []
+
+    def scan(self):
+        return VolumeScan(tuple(v for v in self.volumes if all(v is not a for a in self.away)))
+
+
+class DriveWentAwayTest(RunCase):
+    """A drive that goes away while the run works on a pair ends it absent where nothing was
+    written yet, interrupted where something was — never failed or stopped — and the next
+    run with the drive back completes."""
+
+    def setUp(self):
+        super().setUp()
+        self.volumes = Unplugging(self.s, self.d)
+
+    def gone_from(self, volume, failure):
+        """A side effect that takes ``volume`` away and raises ``failure``."""
+        def effect(*args, **kwargs):
+            self.volumes.away.append(volume)
+            raise failure
+        return effect
+
+    def back(self):
+        self.volumes.away.clear()
+        record = self.only(self.run_now())
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        self.assertEqual(tree(self.dst), tree(self.src))
+
+    def test_an_error_while_the_destination_drive_is_gone_waits_absent(self):
+        self.seed({"a.txt": "a"})
+        write(self.src, "b.txt", "b")
+        missing = FileNotFoundError(errno.ENOENT, "The system cannot find the path specified", str(self.dst))
+        with mock.patch.object(runner, "marker_check", side_effect=self.gone_from(self.d, missing)):
+            record = self.only(self.run_now())
+        self.assertEqual((record.outcome, record.reasons, record.detail),
+                         (Outcome.ABSENT, (DRIVE_WENT_AWAY,),
+                          f"the destination's drive {self.vol_d}\\ went away while the run worked on it"))
+        self.back()
+
+    def test_an_error_naming_the_drive_root_counts_though_the_drive_is_back(self):
+        self.seed({"a.txt": "a"})
+        root = FileNotFoundError(3, "The system cannot find the path specified", f"{self.vol_d}\\")
+        with mock.patch.object(runner, "marker_check", side_effect=root):
+            record = self.only(self.run_now())
+        self.assertEqual((record.outcome, record.reasons), (Outcome.ABSENT, (DRIVE_WENT_AWAY,)))
+
+    def test_an_error_with_both_drives_there_still_fails(self):
+        self.seed({"a.txt": "a"})
+        other = FileNotFoundError(errno.ENOENT, "The system cannot find the path specified", str(self.dst / "x"))
+        with mock.patch.object(runner, "marker_check", side_effect=other):
+            record = self.only(self.run_now())
+        self.assertEqual((record.outcome, record.reasons), (Outcome.FAILED, ("unexpected-error",)))
+
+    def test_an_error_about_a_present_drive_root_that_is_not_its_absence_still_fails(self):
+        self.seed({"a.txt": "a"})
+        denied = PermissionError(errno.EACCES, "Access is denied", f"{self.vol_d}\\")
+        with mock.patch.object(runner, "marker_check", side_effect=denied):
+            record = self.only(self.run_now())
+        self.assertEqual((record.outcome, record.reasons), (Outcome.FAILED, ("unexpected-error",)))
+
+    def test_a_destination_gone_as_it_is_listed_waits_and_logs_what_it_replaced(self):
+        self.seed({"a.txt": "a"})
+        unlistable = ListingError(f"{self.dst} cannot be listed: The device is not ready")
+        with diagnostics.process_log(self.layout, "run") as log, \
+                mock.patch.object(DriveStorage, "list_tree", side_effect=self.gone_from(self.d, unlistable)):
+            record = self.only(self.run_now())
+        self.assertEqual((record.outcome, record.reasons), (Outcome.ABSENT, (DRIVE_WENT_AWAY,)))
+        self.assertIn("recorded in place of: destination-unlistable", log.read_text(encoding="utf-8"))
+        self.back()
+
+    def test_a_stop_a_missing_drive_cannot_cause_is_kept(self):
+        write(self.src, "a.txt", "a")
+        write_marker(self.dst, Marker("f" * 32, "e" * 32))
+        real = runner.marker_check
+
+        def then_gone(*args, **kwargs):
+            found = real(*args, **kwargs)
+            self.volumes.away.append(self.d)
+            return found
+
+        with mock.patch.object(runner, "marker_check", side_effect=then_gone):
+            record = self.only(self.run_now())
+        self.assertEqual((record.outcome, record.reasons), (Outcome.STOPPED, ("marker-mismatch",)))
+
+    def test_a_first_write_failing_as_the_drive_goes_waits_absent(self):
+        write(self.src, "a.txt", "a")
+        missing = FileNotFoundError(errno.ENOENT, "The system cannot find the path specified", str(self.dst))
+        with mock.patch.object(runner, "write_marker", side_effect=self.gone_from(self.d, missing)):
+            record = self.only(self.run_now(first_backup=True))
+        self.assertEqual((record.outcome, record.reasons), (Outcome.ABSENT, (DRIVE_WENT_AWAY,)))
+
+    def test_moves_failing_one_by_one_as_the_drive_goes_are_interrupted_not_completed(self):
+        self.seed({"a.txt": "a", "b.txt": "bb", **{f"other{i}.txt": "o" for i in range(20)}})
+        os.remove(self.src / "b.txt")
+        refused = OSError(errno.EIO, "The device is not ready", str(self.dst / "b.txt"))
+        with mock.patch.object(VersionsBatch, "move_in", side_effect=self.gone_from(self.d, refused)):
+            record = self.only(self.run_now())
+        self.assertEqual((record.outcome, record.reasons), (Outcome.INTERRUPTED, (DRIVE_WENT_AWAY,)))
+        self.back()
+        self.assertEqual(self.versions(), ["b.txt"])
+
+    def test_a_source_gone_as_it_is_listed_waits_instead_of_stopping(self):
+        self.seed({"a.txt": "a"})
+        unlistable = ListingError(f"{self.src} cannot be listed: The device is not ready")
+        with mock.patch.object(runner, "list_tree", side_effect=self.gone_from(self.s, unlistable)):
+            record = self.only(self.run_now())
+        self.assertEqual((record.outcome, record.reasons, record.detail),
+                         (Outcome.ABSENT, (DRIVE_WENT_AWAY,),
+                          f"the source's drive {self.vol_s}\\ went away while the run worked on it"))
+        self.back()
+
+    def test_a_destination_gone_mid_copy_is_interrupted_and_the_next_run_converges(self):
+        self.seed({"a.txt": "a"})
+        write(self.src, "video.bin", os.urandom(8 * MiB))
+        thread, box = self.in_background(bandwidth_limit="2M")
+        status = self.live(lambda st: st.get("engine_pid") and growing_partial(self.dst))
+        self.volumes.away.append(self.d)
+        os.kill(status["engine_pid"], signal.SIGTERM)
+        record = self.only(self.finish(thread, box))
+        self.assertEqual((record.outcome, record.reasons), (Outcome.INTERRUPTED, (DRIVE_WENT_AWAY,)))
+        self.assertEqual(record.planned["files_to_copy"], 1)
+        self.back()
+        self.assertEqual(partials(self.dst), [])
 
 
 class GlobalLockTest(RunCase):
@@ -2467,6 +2652,97 @@ class StoppedCopyCleanupTest(TempDirTest):
         self.assertTrue(result.errors[0].startswith("sub3\\c3.txt: its previous copy could not be moved back out of "
                                                     "versions"), result.errors)
         self.assertEqual((self.dst / batch.folder / moved[0]).read_text(), "old 3")
+
+
+class _KeepingVersions(_CountingDrive):
+    """A destination whose service keeps the earlier versions of every file moved there though
+    the engine asks it to remove them, as OneDrive Personal does (the engine's documentation)."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.kept = VersionsKept()
+
+    def move(self, old, new, **options):
+        _CountingDrive.move(self, old, new, **options)
+        self.kept = VersionsKept(self.kept.files + 1, "API not found")
+
+    @property
+    def versions_kept(self):
+        return self.kept
+
+
+class _ReplacedKeepingVersions:
+    """A stand-in for the engine's transfer that replaced every changed file it was given,
+    its previous copy moved into the batch, and said of each that the service kept its
+    earlier versions."""
+
+    pid = os.getpid()
+    suspended = False
+
+    def __init__(self, source_root, destination_root, backup_dir, files):
+        for relative in files:
+            kept = Path(backup_dir) / relative
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(Path(destination_root) / relative, kept)
+            shutil.copy2(Path(source_root) / relative, Path(destination_root) / relative)
+        self._report = TransferReport(0, StopKind.NONE, {r: 1 for r in files}, tuple(files),
+                                      versions_kept=VersionsKept(len(files), "throttled"))
+
+    def poll(self):
+        return 0
+
+    def stats(self):
+        return None
+
+    def report(self):
+        return self._report
+
+
+class VersionsKeptTest(TempDirTest):
+    """Files a run moves or replaces on a service that keeps their earlier versions though
+    asked to remove them: every rename, move and copy stands, and one of the pair's errors
+    says how many files kept theirs and why, the outcome unchanged."""
+
+    def test_the_pair_says_how_many_files_kept_their_versions_and_why(self):
+        src, dst = self.tmp / "s", self.tmp / "d"
+        moment = (1_600_000_000_000_000_000,) * 2
+        os.utime(write(src, "renamed.txt", "aaa"), ns=moment)
+        os.utime(write(dst, "before.txt", "aaa"), ns=moment)
+        write(dst, "gone.txt", "bbbb")
+        write(src, "changed.txt", "new copy")
+        os.utime(write(dst, "changed.txt", "old"), ns=moment)
+        status = LiveStatus("a" * 32, os.getpid(), "j" * 32, "Job", "manual", "2026-12-07T10:00:00Z", pair_index=1)
+        board = StatusBoard(RuntimeLayout(self.tmp / "state"), status)
+        board.open()
+        self.addCleanup(board.close)
+        control = RunControl(status)
+        plan = build_plan(list_tree(src, Side.SOURCE, drive_root=False),
+                          list_tree(dst, Side.DESTINATION, drive_root=False), trust_temporaries=True)
+        decision = judge(plan, holds=HoldThresholds(count_floor=1000, percent=100, share=None), first_run=False,
+                         destination=volume(2, letter="E"))
+        self.assertEqual((len(plan.renames), len(plan.deleted), len(plan.changed)), (1, 1, 1))
+        storage = _KeepingVersions(dst)
+        batch = VersionsBatch(storage, datetime.now(timezone.utc))
+
+        def transfer(engine, source_root, destination_root, files, **options):
+            return _ReplacedKeepingVersions(source_root, destination_root, options["backup_dir"], files)
+
+        with mock.patch.object(apply, "Transfer", transfer):
+            result = apply_pair(plan, decision, source_root=src, destination_root=storage, batch=batch,
+                                engine=Engine(self.tmp / "none.exe", "v0"), control=control,
+                                pump=StatusPump(board, control), list_path=self.tmp / "state" / "list.files")
+        self.assertEqual((result.renamed, result.moved_to_versions, result.files_copied), (1, 2, 1))
+        self.assertIsNone(result.engine_failure)
+        self.assertEqual(result.versions_kept, VersionsKept(3, "API not found"))
+        self.assertEqual(result.errors, ["the service would not remove the earlier versions it keeps of 3 files the "
+                                         "run moved or gave a time, which stay counted against its storage: "
+                                         "API not found"])
+        self.assertEqual((dst / "renamed.txt").read_text(), "aaa")
+        self.assertEqual((dst / "changed.txt").read_text(), "new copy")
+        self.assertEqual(sorted(tree(dst / batch.folder)), ["changed.txt", "gone.txt"])
+
+    def test_a_drive_says_nothing_of_versions(self):
+        self.assertEqual(DriveStorage(self.tmp).versions_kept, VersionsKept())
 
 
 class _Engine:

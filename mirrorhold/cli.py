@@ -21,6 +21,15 @@
                                     through, its unlock, and the remotes it holds
     password set / password clear   remember the configuration's password, sealed for this
                                     Windows account (asked for, never shown), or forget it
+    encrypt REMOTE[:FOLDER] [--name NAME] [--own-passwords]
+            [--lock remembered | --lock command --lock-command PROGRAM ARG ...]
+                                    make an encrypted remote in the configuration, lying over
+                                    the folder (MirrorHold at REMOTE's top when none is named)
+                                    and named NAME (REMOTE-encrypted when none is), and print
+                                    its passwords once, to keep: long and random, or asked for
+                                    with --own-passwords. A configuration that is not locked
+                                    is locked first, with --lock: its password asked for and
+                                    remembered, or printed by the command
     unlock [--seal FILE]            print the remembered password: what the engine runs as
                                     the configuration's password command (--seal: another
                                     sealed file, a password on trial before it is remembered)
@@ -160,7 +169,7 @@ from .records.admission import WaitedFor, line_words, starting
 from .records.status import (ANY_KIND, KIND_REPAIR, KIND_VERIFICATION, UNREADABLE, CancelMode, NoSuchRun, Phase,
                              find_run, is_repair, is_verification, line_order, observe_runs, request, run_next)
 from .reminders import reminding
-from .remotes import seal
+from .remotes import encrypt, seal
 from .remotes.facts import Reach
 from .remotes.reach import (PasswordRefused, RemoteSetupError, gather, has_a_password, look, open_session,
                             remember_password)
@@ -257,6 +266,12 @@ def _parser() -> argparse.ArgumentParser:
     remotes.add_argument("--unlock-command", nargs=argparse.REMAINDER, metavar="PROGRAM ARG")
     password = sub.add_parser("password")
     password.add_argument("action", choices=("set", "clear"))
+    encrypting = sub.add_parser("encrypt")
+    encrypting.add_argument("over", metavar="REMOTE[:FOLDER]")
+    encrypting.add_argument("--name")
+    encrypting.add_argument("--own-passwords", action="store_true")
+    encrypting.add_argument("--lock", choices=(Unlock.REMEMBERED.value, Unlock.COMMAND.value))
+    encrypting.add_argument("--lock-command", nargs=argparse.REMAINDER, metavar="PROGRAM ARG")
     unlock = sub.add_parser("unlock")
     unlock.add_argument("--seal", type=Path, metavar="FILE")
     preview = sub.add_parser("preview")
@@ -699,6 +714,98 @@ def _cmd_password(s: _Session) -> int:
     if settings != remembered:
         s.save(_with_remotes(contents, remembered))
     s.say(seal.REMINDER)
+    return EXIT_OK
+
+
+def _new_password(s: _Session, prompt: str) -> str:
+    """A password asked for twice, never shown; refused when the two typed differ."""
+    first = s.ask_password(prompt)
+    if s.ask_password("The same again (not shown): ") != first:
+        raise _Usage("the two passwords typed differ")
+    return first
+
+
+def _print_whole(s: _Session, text: str) -> None:
+    """``text`` on standard output and nowhere else: as UTF-8 where the output is not a
+    console — a file it is kept in, whose code page could hold no other spelling of every
+    character — and as text to a console, which shows every character as it is."""
+    stream = getattr(s.out, "buffer", None)
+    if stream is None or s.out.isatty():
+        print(text, file=s.out)
+        return
+    s.out.flush()
+    stream.write((text + "\n").encode("utf-8"))
+    stream.flush()
+
+
+def _cmd_encrypt(s: _Session) -> int:
+    """Make an encrypted remote (``remotes.encrypt``), locking the configuration first where
+    it opens without a password. Every check that changes nothing, and the passwords asked
+    for, come before the lock; the settings that open the file are saved as it is locked; the
+    passwords are printed once, whole, to standard output alone and never to a log — also
+    beside a refusal that came once the engine was asked to make the remote."""
+    contents = s.load()
+    args = s.args
+    try:
+        over = (RemoteEndpoint.parse(args.over) if ":" in args.over
+                else RemoteEndpoint(args.over, encrypt.DEFAULT_FOLDER))
+    except ContractError as exc:
+        raise _Usage(str(exc)) from None
+    name = args.name if args.name is not None else encrypt.default_name(over.remote)
+    if args.lock_command == []:
+        raise _Usage("--lock-command needs the command: --lock-command PROGRAM ARG ..., last on the line")
+    how = Unlock(args.lock) if args.lock else (Unlock.COMMAND if args.lock_command else None)
+    if args.lock_command is not None and how is not Unlock.COMMAND:
+        raise _Usage("--lock-command goes with --lock command")
+    if how is Unlock.COMMAND and not args.lock_command:
+        raise _Usage("--lock command needs the command: --lock-command PROGRAM ARG ..., last on the line")
+    preferences = contents.preferences
+    try:
+        encrypt.check_request(contents.jobs, over, name)
+        locked_already = encrypt.is_locked(preferences)
+        if not locked_already and how is None:
+            raise _Usage(f"{encrypt.NOT_LOCKED} with --lock remembered (its password asked for and remembered) or "
+                         "--lock command --lock-command PROGRAM ARG ... (printed by the command)")
+        encrypt.examine(preferences, s.store.path, contents.jobs, over, name)
+        if args.own_passwords:
+            password = _new_password(s, "Password of the encrypted remote (not shown): ")
+            salt = _new_password(s, "Its salt password, another one (not shown): ")
+            encrypt.check_passwords(password, salt)
+        else:
+            password, salt = encrypt.new_passwords()
+        if locked_already:
+            if how is not None:
+                s.say("the configuration is locked already")
+        else:
+            if how is Unlock.REMEMBERED:
+                chosen = _new_password(s, f"New password of the rclone configuration "
+                                          f"{preferences.remotes.configuration} (not shown): ")
+                lock = encrypt.Lock(Unlock.REMEMBERED, password=chosen)
+            else:
+                lock = encrypt.Lock(Unlock.COMMAND, command=tuple(args.lock_command))
+
+            def save(settings: RemoteSettings) -> None:
+                s.read_as = s.store.save(_with_remotes(s.load(), settings), expected=s.read_as)
+
+            try:
+                locked = encrypt.lock(preferences, s.store.path, lock, save)
+            except (StoreConflict, StoreError) as exc:
+                said = SAVE_CONFLICT if isinstance(exc, StoreConflict) else str(exc)
+                choose = "--unlock remembered" if how is Unlock.REMEMBERED else \
+                    "--unlock command --unlock-command PROGRAM ARG ..."
+                raise _Usage(f"the configuration is locked, but the job file could not be saved to say how it is "
+                             f"opened ({said}): choose its unlock with 'mirrorhold remotes {choose}'") from None
+            preferences = replace(preferences, remotes=locked)
+            s.say(f"the configuration is locked; it is opened with {_unlock_words(locked)}")
+            if locked.unlock is Unlock.REMEMBERED:
+                s.say(seal.REMINDER)
+        made = encrypt.make(preferences, s.store.path, contents.jobs, over, name, password, salt)
+    except encrypt.EncryptRefused as exc:
+        if exc.made is not None:
+            _print_whole(s, exc.made.recovery())
+        raise _Usage(str(exc)) from None
+    _print_whole(s, made.recovery())
+    s.say(f"back up to it with a destination of {made.name}, such as --remote-dest {made.name}:Backups")
     return EXIT_OK
 
 
@@ -1313,7 +1420,7 @@ def _cmd_automatic(s: _Session) -> int:
 _COMMANDS = {"volumes": _cmd_volumes, "jobs": _cmd_jobs, "add": _cmd_add, "remove": _cmd_remove,
              "validate": _cmd_validate, "resolve": _cmd_resolve, "export": _cmd_export,
              "import": _cmd_import, "engine": _cmd_engine, "remotes": _cmd_remotes, "password": _cmd_password,
-             "unlock": _cmd_unlock, "preview": _cmd_preview, "run": _cmd_run,
+             "encrypt": _cmd_encrypt, "unlock": _cmd_unlock, "preview": _cmd_preview, "run": _cmd_run,
              "verify": _cmd_verify, "repair": _cmd_repair,
              "status": _cmd_status, "history": _cmd_history, "pause": _cmd_pause, "resume": _cmd_resume,
              "cancel": _cmd_cancel, "next": _cmd_next, "when": _cmd_when, "install": _cmd_install,

@@ -50,8 +50,10 @@ place at a time (``reordered``): the order is the job file's (``StoreContents.in
 so the window, the command line and every copy read it alike. Groups stay above the jobs
 in no group, and a job leaves its group only through *Move to group*.
 
-Which groups the user closed in the list is the GUI's own remembered state
-(``Preferences.gui_state``), kept under one key (``collapsed_groups``, ``with_collapsed``).
+Which groups and which jobs the user closed in the list is the GUI's own remembered state
+(``Preferences.gui_state``), kept under a key for each (``collapsed_groups`` and
+``with_collapsed``, ``collapsed_jobs`` and ``with_collapsed_jobs``); a row not named there
+opens. What is kept is read from the list as it stands (``closed_in_list``).
 """
 from __future__ import annotations
 
@@ -70,6 +72,9 @@ from .verify_model import GIVES_WAY
 
 COLLAPSED_KEY = "collapsed_groups"
 """The key of the GUI's remembered state that lists the groups closed in the job list."""
+
+COLLAPSED_JOBS_KEY = "collapsed_jobs"
+"""The key of the GUI's remembered state that lists the jobs closed in the job list."""
 
 NEW_GROUP_NOTE = "Right-click jobs to move them into a group."
 
@@ -463,15 +468,51 @@ def group_name_problem(contents: StoreContents, name: str, besides: Optional[str
 def collapsed_groups(gui_state: Mapping[str, Any]) -> Set[str]:
     """The groups closed in the job list, as remembered; anything else under the key is
     passed over."""
-    value = gui_state.get(COLLAPSED_KEY)
-    return {v for v in value if isinstance(v, str)} if isinstance(value, list) else set()
+    return _ids(gui_state, COLLAPSED_KEY)
 
 
 def with_collapsed(gui_state: Mapping[str, Any], collapsed: Collection[str]) -> Dict[str, Any]:
     """The GUI's remembered state holding ``collapsed`` as the groups closed."""
+    return _with_ids(gui_state, COLLAPSED_KEY, collapsed)
+
+
+def collapsed_jobs(gui_state: Mapping[str, Any]) -> Set[str]:
+    """The jobs closed in the job list, as remembered; anything else under the key is
+    passed over."""
+    return _ids(gui_state, COLLAPSED_JOBS_KEY)
+
+
+def with_collapsed_jobs(gui_state: Mapping[str, Any], collapsed: Collection[str]) -> Dict[str, Any]:
+    """The GUI's remembered state holding ``collapsed`` as the jobs closed."""
+    return _with_ids(gui_state, COLLAPSED_JOBS_KEY, collapsed)
+
+
+def closed_in_list(entries: Sequence[object], is_open: Callable[[str], bool]) -> Tuple[Set[str], Set[str]]:
+    """The groups and the jobs closed in the list, by id, read from each row's open state
+    (``is_open``, by its iid) — what the user sees, a row the list opened itself to show
+    the selection included."""
+    groups: Set[str] = set()
+    jobs: Set[str] = set()
+    for entry in entries:
+        if isinstance(entry, GroupRow):
+            if not is_open(entry.iid):
+                groups.add(entry.group_id)
+            rows: Sequence[JobRow] = entry.jobs
+        else:
+            rows = (entry,) if isinstance(entry, JobRow) else ()
+        jobs.update(row.job_id for row in rows if not is_open(row.iid))
+    return groups, jobs
+
+
+def _ids(gui_state: Mapping[str, Any], key: str) -> Set[str]:
+    value = gui_state.get(key)
+    return {v for v in value if isinstance(v, str)} if isinstance(value, list) else set()
+
+
+def _with_ids(gui_state: Mapping[str, Any], key: str, ids: Collection[str]) -> Dict[str, Any]:
     state = dict(gui_state)
-    if collapsed:
-        state[COLLAPSED_KEY] = sorted(collapsed)
+    if ids:
+        state[key] = sorted(ids)
     else:
-        state.pop(COLLAPSED_KEY, None)
+        state.pop(key, None)
     return state

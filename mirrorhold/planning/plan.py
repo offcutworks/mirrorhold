@@ -18,7 +18,12 @@ Categories (paths relative to the pair's roots):
   a tie), moved on the destination instead of copied again; and every file whose name
   differs in letter case alone, which the engine does not propagate.
   ``dir_case_renames`` are the folders whose names differ in case alone. A rename is
-  not a removal.
+  not a removal. ``folder_renames`` are the destination-only folders renamed or moved at
+  the source whole — every file in one renamed to its same place below one source-only
+  folder, every folder in it having its place there too — which move whole rather than
+  file by file; their files' renames stay in ``renames``, for the count and for a
+  destination that cannot move the folder. Such a folder is no longer among
+  ``deleted_dirs``; one holding an entry its listing passed over is not one.
 - **temporaries** — the engine's unfinished copies on a destination this tool already
   owns: removed, never mirrored and never moved into versions as if they were data.
 - **kept** — destination-only files beneath a source path that could not be read
@@ -66,12 +71,26 @@ class Rename:
 
 
 @dataclass(frozen=True)
+class FolderRename:
+    """A destination-only folder whose every file is renamed to the same place below one
+    source-only folder, each of its folders having its place there too: a folder renamed or
+    moved at the source. ``renames``: its files' renames, which ``PairPlan.renames`` holds
+    too — what moving the folder whole makes, and what is made file by file where it cannot
+    be moved whole."""
+    old: str        # destination path now
+    new: str        # destination path after the move (the source's spelling)
+    renames: Tuple[Rename, ...]
+    arriving: Tuple[str, ...] = ()   # the folders the move brings to their places: ``new`` and those below it
+
+
+@dataclass(frozen=True)
 class PairPlan:
     new: Tuple[Entry, ...] = ()
     changed: Tuple[Change, ...] = ()
     deleted: Tuple[Entry, ...] = ()
     deleted_dirs: Tuple[str, ...] = ()
     renames: Tuple[Rename, ...] = ()
+    folder_renames: Tuple[FolderRename, ...] = ()
     dir_case_renames: Tuple[Tuple[str, str], ...] = ()
     dirs_to_create: Tuple[str, ...] = ()
     temporaries: Tuple[str, ...] = ()
@@ -239,6 +258,58 @@ def _match_renames(gone: Sequence[Entry], arrived: Sequence[Entry], window_ns: i
     return (pairs, [e for e in gone if e.key not in matched_old], [e for e in arrived if e.key not in matched_new])
 
 
+def _folder_renames(destination: TreeListing, source_dirs: Dict[str, str], dest_only_dirs: Set[str],
+                    renames: Sequence[Rename]) -> List[FolderRename]:
+    """The top-most destination-only folders renamed or moved whole at the source
+    (``FolderRename``), each with a distinct source-only folder that neither the destination
+    holds nor another's move makes, ordered so a folder's place exists before one moves
+    below it. A folder holding an entry its listing passed over — unreadable, a link —
+    is not one: the move would carry it where the plan never placed it."""
+    by_old = {path_key(r.old): r for r in renames if not r.case_only}
+    passed_over = {parent for key in destination.skipped_keys() for parent in parent_keys(key)}
+    files_under: Dict[str, List[str]] = defaultdict(list)
+    for key in destination.files:
+        for parent in parent_keys(key):
+            if parent in dest_only_dirs:
+                files_under[parent].append(key)
+    dirs_under: Dict[str, List[str]] = defaultdict(list)
+    for key in destination.dirs:
+        for parent in parent_keys(key):
+            if parent in dest_only_dirs:
+                dirs_under[parent].append(key)
+    found: List[FolderRename] = []
+    taken: Set[str] = set()
+    targets: Set[str] = set()
+    for old in sorted(dest_only_dirs, key=lambda k: (k.count("\\"), k)):
+        if any(p in taken for p in parent_keys(old)) or not files_under[old] or old in passed_over:
+            continue
+        target: Optional[str] = None
+        moved: List[Rename] = []
+        for key in files_under[old]:
+            rename = by_old.get(key)
+            below = key[len(old) + 1:]
+            new = path_key(rename.new) if rename is not None else ""
+            if rename is None or not new.endswith("\\" + below):
+                break
+            place = new[:-len(below) - 1]
+            if target is None:
+                target = place
+            elif place != target:
+                break
+            moved.append(rename)
+        else:
+            if (target in source_dirs and target not in destination.dirs and target not in targets
+                    and left_out(source_dirs[target]) is None
+                    and all(f"{target}\\{d[len(old) + 1:]}" in source_dirs for d in dirs_under[old])):
+                arriving = [target] + [f"{target}\\{d[len(old) + 1:]}" for d in dirs_under[old]]
+                found.append(FolderRename(destination.dirs[old], source_dirs[target],
+                                          tuple(sorted(moved, key=lambda r: path_key(r.old))),
+                                          tuple(sorted(source_dirs[k] for k in arriving))))
+                taken.add(old)
+                targets.add(target)
+    return sorted(found, key=lambda f: (f.new.count("\\"), path_key(f.new)))
+
+
 def build_plan(source: TreeListing, destination: TreeListing, *, time_window_ns: int = 0,
                trust_temporaries: bool = False, leave: FrozenSet[str] = frozenset()) -> PairPlan:
     """The plan for one pair. ``trust_temporaries``: the destination's marker matched
@@ -296,8 +367,10 @@ def build_plan(source: TreeListing, destination: TreeListing, *, time_window_ns:
     dest_only_dirs = {k for k in destination.dirs if k not in source_dirs and not _under(k, protected)
                       and not _under(k, destination_links) and left_out(destination.dirs[k]) is None
                       and k not in around_left}
+    folder_renames = _folder_renames(destination, source_dirs, dest_only_dirs, renames)
+    moving_whole = {path_key(f.old) for f in folder_renames}
     deleted_dirs = sorted(destination.dirs[k] for k in dest_only_dirs
-                          if not any(p in dest_only_dirs for p in parent_keys(k)))
+                          if not any(p in dest_only_dirs for p in parent_keys(k)) and k not in moving_whole)
     dir_case = sorted(((destination.dirs[k], source_dirs[k]) for k in destination.dirs.keys() & source_dirs.keys()
                        if _last(destination.dirs[k]) != _last(source_dirs[k])
                        and left_out(destination.dirs[k]) is None and left_out(source_dirs[k]) is None),
@@ -310,7 +383,8 @@ def build_plan(source: TreeListing, destination: TreeListing, *, time_window_ns:
                        if left_out(p) is not None and path_key(p) not in holding), key=lambda s: s.path)
 
     return PairPlan(new=tuple(new), changed=tuple(changed), deleted=tuple(deleted), deleted_dirs=tuple(deleted_dirs),
-                    renames=tuple(renames), dir_case_renames=tuple(dir_case), dirs_to_create=tuple(dirs_to_create),
+                    renames=tuple(renames), folder_renames=tuple(folder_renames), dir_case_renames=tuple(dir_case),
+                    dirs_to_create=tuple(dirs_to_create),
                     temporaries=tuple(sorted(temporaries)), kept=tuple(kept), blocked=tuple(blocked),
                     unchanged=unchanged, destination_files=destination.file_count,
                     source_skipped=tuple(source.skipped), destination_skipped=tuple(destination.skipped),

@@ -7,17 +7,22 @@ import http.client
 import io
 import json
 import subprocess
+import threading
 import unittest
+import urllib.error
+from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from support import TempDirTest
 
-from mirrorhold.engine import rclone
-from mirrorhold.engine.rclone import (PINNED_VERSION, Configuration, Engine, EngineError, RemoteControl, RemoteRoot,
-                                      Transfer, engine_command, engine_environment, locate_engine, open_engine,
-                                      parse_version, pinned_engine_path, space_separated, without_queries)
-from mirrorhold.engine.remote import RemoteError, _configuration_reason, parse_time
+from mirrorhold.engine import rclone, remote
+from mirrorhold.engine.rclone import (NO_SERVICE_VERSIONS, PINNED_VERSION, Configuration, Engine, EngineError,
+                                      RemoteControl, RemoteRoot, Transfer, VersionsKept, engine_command,
+                                      engine_environment, locate_engine, open_engine, parse_version,
+                                      pinned_engine_path, space_separated, versions_kept_reason, without_queries)
+from mirrorhold.engine.remote import RemoteError, RemoteSession, _configuration_reason, parse_time
 
 
 class AdapterTest(TempDirTest):
@@ -210,6 +215,131 @@ class TransferTest(TempDirTest):
         self.assertEqual(report.identical, {"same.bin": 10})
         self.assertEqual(report.failed, {"f02.txt": 'Put "https://host.example/f": 403 Forbidden'})
         self.assertEqual(report.errors, ())
+
+    def test_a_copy_onto_a_remote_asks_the_engine_to_keep_no_service_versions(self):
+        """A copy onto a drive reaches no remote and is not told."""
+        root = RemoteRoot("cloud", "backup")
+        _transfer, call = self.started(root, root.joined(".mirrorhold\\versions\\B1"),
+                                       Configuration(self.tmp / "c.conf"))
+        self.assertEqual(NO_SERVICE_VERSIONS, ("--onedrive-no-versions",))
+        for option in NO_SERVICE_VERSIONS:
+            self.assertIn(option, call.args[1])
+        _transfer, call = self.started(self.tmp / "dst", self.tmp / "dst" / "B1")
+        for option in NO_SERVICE_VERSIONS:
+            self.assertNotIn(option, call.args[1])
+
+    def test_versions_the_service_kept_are_counted_and_fail_no_file(self):
+        """The engine's OneDrive backend says so of the object it moved into the batch — by its
+        path there — or set the time of, after the move or the time is made (its v1.75.1
+        source); a file moved into the batch and never copied again is no failure either."""
+        transfer, _call = self.started(RemoteRoot("cloud", "backup"), RemoteRoot("cloud", "backup/B1"),
+                                       Configuration(self.tmp / "c.conf"))
+        for entry in (
+                {"level": "error", "msg": "Failed to remove versions: API not found", "object": "a.txt",
+                 "objectType": "*onedrive.Object"},
+                {"level": "info", "msg": "Moved (server-side) to: OneDrive root 'backup/B1'", "object": "a.txt",
+                 "objectType": "*onedrive.Object"},
+                {"level": "info", "msg": "Copied (new)", "object": "a.txt", "objectType": "*local.Object", "size": 3},
+                {"level": "error", "msg": "Failed to remove versions: API not found", "object": "b.txt",
+                 "objectType": "*onedrive.Object"},
+                {"level": "info", "msg": "Moved (server-side) to: OneDrive root 'backup/B1'", "object": "b.txt",
+                 "objectType": "*onedrive.Object"},
+                {"level": "error", "msg": "Failed to remove versions: throttled", "object": "same.bin",
+                 "objectType": "*onedrive.Object"},
+                {"level": "info", "msg": "Updated modification time in destination", "object": "same.bin",
+                 "objectType": "*onedrive.Object"}):
+            transfer._consume(json.dumps(entry))
+        report = transfer.report()
+        self.assertEqual(report.versions_kept.files, 3)
+        self.assertIn(report.versions_kept.reason, ("API not found", "throttled"))
+        self.assertEqual((report.failed, report.errors), ({}, ()))
+        self.assertEqual(report.moved_to_backup, ("a.txt", "b.txt"))
+        self.assertEqual((report.copied, report.identical), ({"a.txt": 3}, {"same.bin": 10}))
+        self.assertTrue(report.ended_as_expected)
+
+
+def _bare_session(said=()):
+    """A remote session with no engine behind it: what its engine said, ``said``, read from
+    its error output; its remote control a stand-in each test sets."""
+    session = RemoteSession.__new__(RemoteSession)
+    notes = []
+    session._note = notes.append
+    session._asking = remote.ASK_ONCE_MORE
+    session._settle_lock = threading.Lock()
+    session._said = deque(maxlen=remote._SAID_KEPT)
+    session._said_lock = threading.Lock()
+    session._versions_kept = VersionsKept()
+    session._process = SimpleNamespace(stderr=io.StringIO("".join(f"{line}\n" for line in said)), poll=lambda: None)
+    session._control = mock.Mock()
+    return session, notes
+
+
+def _refused(reason: str):
+    """The engine's remote control refusing a request with ``reason``, as it answers one."""
+    def refuse(*_args, **_kwargs):
+        body = json.dumps({"error": reason, "status": 500}).encode()
+        raise urllib.error.HTTPError("http://127.0.0.1/operations/uploadfile", 500, "refused", {}, io.BytesIO(body))
+    return refuse
+
+
+class ServiceVersionsTest(TempDirTest):
+    """The earlier versions a service keeps of a file the engine changes: removed where the
+    engine is asked to (``NO_SERVICE_VERSIONS``), and counted where the service keeps them."""
+
+    def test_a_sessions_engine_is_asked_to_keep_no_service_versions(self):
+        started = []
+
+        def refuse(engine, args, control, **options):
+            started.append(list(args))
+            raise EngineError("not started here")
+
+        with mock.patch.object(remote, "start_controlled", side_effect=refuse), self.assertRaises(RemoteError):
+            RemoteSession(Engine(Path("r.exe"), PINNED_VERSION), Configuration(self.tmp / "c.conf"))
+        self.assertEqual(started[0][0], "rcd")
+        for option in NO_SERVICE_VERSIONS:
+            self.assertIn(option, started[0])
+
+    def test_the_services_reason_is_read_from_the_engines_words(self):
+        self.assertEqual(versions_kept_reason("2026/12/07 10:00:01 ERROR : d/a.txt: Failed to remove versions: "
+                                              "API not found"), "API not found")
+        self.assertEqual(versions_kept_reason("j.json: Failed to remove versions: nope"), "nope")
+        self.assertEqual(versions_kept_reason("Failed to remove versions"), "no reason given")
+        self.assertIsNone(versions_kept_reason("ERROR : d/a.txt: Failed to copy: 403 Forbidden"))
+        self.assertEqual(VersionsKept(5, "b").since(VersionsKept(3, "a")), VersionsKept(2, "b"))
+        self.assertEqual(VersionsKept(3, "a").since(VersionsKept(3, "a")), VersionsKept())
+
+    def test_a_session_counts_the_files_whose_versions_were_kept_and_notes_the_first(self):
+        """A move or a time the engine set logs it, and the request succeeds; a write's refusal
+        the remote control also logs, and only its answer counts (measured: the remote control
+        logs every request it refuses)."""
+        session, notes = _bare_session([
+            "2026/12/07 10:00:00 NOTICE: Serving remote control on http://127.0.0.1:5572/",
+            "2026/12/07 10:00:01 ERROR : d/a.txt: Failed to remove versions: API not found",
+            "2026/12/07 10:00:02 ERROR : d/b.txt: Failed to remove versions: API not found",
+            '2026/12/07 10:00:03 ERROR : rc: "operations/uploadfile": error: j.json: Failed to remove versions: '
+            'API not found',
+            '2026/12/07 10:00:04 ERROR : rc: "operations/deletefile": error: object not found'])
+        session._read_log()
+        self.assertEqual(session.versions_kept, VersionsKept(2, "API not found"))
+        self.assertEqual(len(notes), 1)
+        self.assertIn("API not found", notes[0])
+        self.assertEqual(len(session._said), 5)
+
+    def test_a_write_whose_earlier_versions_were_kept_is_written(self):
+        """The engine reports the kept versions only once the upload is complete (its v1.75.1
+        source); any other refusal is the write's failure."""
+        session, notes = _bare_session()
+        root = RemoteRoot("cloud", "backup")
+        session._control.request.side_effect = _refused(".mirrorhold/job.json: Failed to remove versions: "
+                                                        "API not found")
+        session.write(root, ".mirrorhold\\job.json", b"{}")
+        self.assertEqual(session.versions_kept, VersionsKept(1, "API not found"))
+        self.assertEqual(len(notes), 1)
+        session._control.request.side_effect = _refused("permission denied")
+        with self.assertRaises(RemoteError) as caught:
+            session.write(root, ".mirrorhold\\job.json", b"{}")
+        self.assertIn("permission denied", str(caught.exception))
+        self.assertEqual(session.versions_kept.files, 1)
 
 
 if __name__ == "__main__":

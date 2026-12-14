@@ -10,8 +10,10 @@ binary.
 
 **Governing rule.** Nothing inside a source is ever changed, and nothing on a
 destination is destroyed except by the user's opt-in version cleanup: every removal or
-replacement on a destination is a move into that destination's versions. Where safety
-and automation conflict, safety wins.
+replacement on a destination is a move into that destination's versions. The one other
+thing removed is a service's own history of a file: on OneDrive for Business and SharePoint,
+every earlier version the service keeps of a file the tool moves, writes over or sets the
+time of (*The engine*). Where safety and automation conflict, safety wins.
 
 **Stage.** Published since 2026-11-05. A change weighs what it does to the files,
 settings and commands of earlier releases, but no release promises compatibility with
@@ -27,8 +29,8 @@ is built, which is not a defect.
 | Creation-time validation and the source survey | Built (`mirrorhold/jobs/validation.py`, `survey.py`) |
 | Engine adapter (locate, version pin, windowless start with its configuration named, explicit-list transfer and its control, onto a folder of this computer or of a remote; a remote's folders and files through one engine serving a session, which a run, a preview, a verification and a repair reach; the engine's check of an encrypted remote's copies) | Built (`mirrorhold/engine/rclone.py`, `remote.py`) |
 | The destination-storage seam, the one place that reaches a destination's files: a folder of this computer, or a folder of a remote through one engine serving a session; the run, the preview, the version cleanup, verification, repair, the records' copies on a destination and the window's look at one reach a drive's through it, and a remote's the run, the preview, the version cleanup, verification, repair, the records' copies there and `resolve`'s look at its marker | Built (`mirrorhold/storage/`) |
-| The user's rclone configuration as it is reached: which file, its unlock, the remembered password sealed for the user's Windows account, a look at a remote folder through the engine, the capability floor a remote must meet | Built (`mirrorhold/remotes/`) |
-| Command line: volumes, jobs, add, remove, validate, resolve, export, import, engine, remotes, password, unlock, preview, run, verify, repair, status, history, pause, resume, cancel, next, when, install, uninstall, installation, reconcile, automatic | Built (`mirrorhold/cli.py`) |
+| The user's rclone configuration as it is reached: which file, its unlock, the remembered password sealed for the user's Windows account, a look at a remote folder through the engine, the capability floor a remote must meet, an encrypted remote made on request, the configuration locked first | Built (`mirrorhold/remotes/`) |
+| Command line: volumes, jobs, add, remove, validate, resolve, export, import, engine, remotes, password, encrypt, unlock, preview, run, verify, repair, status, history, pause, resume, cancel, next, when, install, uninstall, installation, reconcile, automatic | Built (`mirrorhold/cli.py`) |
 | Planning, the run and its safety gate, status, records, run control | Built (`mirrorhold/planning/`, `mirrorhold/run/`, `mirrorhold/records/`) |
 | The computer kept from falling asleep by itself, and the work named on Windows' shutdown screen, while a run, verification or repair works, as the user chooses | Built (`mirrorhold/power.py`) |
 | An icon in the notification area while a run, verification or repair works — its progress, the window, pause, resume and cancel — brought up by the activity and shown by the window's unit in a short-lived process of its own | Built (`mirrorhold/tray.py`, `mirrorhold_gui/tray_model.py`, `tray_view.py`) |
@@ -138,6 +140,8 @@ mirrorhold_gui/
 |-- window_model.py               where the main window opens: its remembered place
 |-- groups_model.py, groups_view.py      groups, what a selection allows, New / Rename group
 |-- editor_model.py, editor_view.py      New job / Edit job
+|-- encrypt_model.py, encrypt_view.py    an encrypted remote made as a destination is added, and
+|                                        what to keep of it, shown once
 |-- preview_model.py, preview_view.py    preview and confirmation
 |-- runs_model.py, runs_view.py          runs, verifications and repairs in progress, cancel, stop
 |-- tray_model.py, tray_view.py          the notification-area icon while an activity works or a
@@ -289,7 +293,10 @@ folder of this computer. The configuration is one for every job: the preferences
 path and its unlock — none, the password remembered (*Runtime files and privacy*), or a
 command of the user's own that prints it, kept as its program and arguments — and nothing
 the configuration holds. MirrorHold never reads or copies that file and never signs in to a
-service; the engine, handed the file and its unlock, does. A remote's folder is proved the
+service; the engine, handed the file and its unlock, does. The file changes only where the
+user asks for an encrypted remote: the engine then adds one and, where the file opens
+without a password, locks it first (*An encrypted remote made on request*, under *The
+engine*). A remote's folder is proved the
 job's by its marker as a drive's is (*Identity*), and two remote folders contain one another
 by remote and folder compared without case, which refuses more overlaps rather than fewer.
 
@@ -315,9 +322,10 @@ written through the exchange (*Files the processes share*, above). A save is ato
 file it replaces, as the save read it, into `Config/previous/` (the newest five are kept,
 the older removed once the save is written; one another program holds is left for a later
 save to remove) — unless the save
-only rearranges: it changes the GUI's remembered state, which the window saves as it
-closes, or the order of the jobs and groups, which it saves at each move, and nothing
-else; their copies would otherwise push out the copies holding a change. Saves are serialised by a
+only rearranges: it changes the GUI's remembered state, which the window saves as a group
+or a job is opened or closed and as it closes, or the order of the jobs and groups, which
+it saves at each move, and nothing else; their copies would otherwise push out the copies
+holding a change. Saves are serialised by a
 lock beside the file (`mirrorhold.json.lock`), and a save is given what the file held
 when its caller read it: when the file holds anything else — another window or command
 saved in between — the save is refused and nothing written. The window and the command
@@ -518,9 +526,19 @@ the source could not be read — is recorded at once. Each destination:
    a job may switch this hold off), or when a changed file lost its signature, whatever
    the job's values. Held removals let the run copy its new files and nothing else.
 4. **Apply** (`run/apply.py`). In order: the engine's leftovers are removed (only on a
-   destination the tool already owned); renames are made on the destination;
+   destination the tool already owned); renames are made on the destination, phase
+   *renaming* counting them — a folder renamed or moved whole at the source, every file in
+   it renamed to its same place below one new folder and every folder in it having its
+   place there too, moved whole in one operation where the destination moves folders so
+   (a drive, or a service that moves a folder in one operation of its own), its files
+   renamed one by one where it cannot be and the emptied folder then removed; one holding
+   an entry its listing passed over — unreadable, a link — is renamed file by file, since a
+   whole move would carry it along (measured on the development machine: tens of
+   thousands of renames onto a OneDrive destination, made file by file, came to about a day's
+   work);
    destination-only folders move whole, and destination-only files one by one, into the
-   run's versions batch, `.mirrorhold/versions/<UTC start, YYYY-MM-DDTHH-MM-SSZ>/` with
+   run's versions batch (phase *moving into versions*, counting the files),
+   `.mirrorhold/versions/<UTC start, YYYY-MM-DDTHH-MM-SSZ>/` with
    the original hierarchy (a destination-only folder holding no file at all is removed
    instead, and one holding what a shared destination leaves, or a file a run cannot
    carry under its own name, never moves whole: its
@@ -529,8 +547,9 @@ the source could not be read — is recorded at once. Each destination:
    outside such folders; each changed file is opened the engine's way (phase
    *checking changed files*, counted); the engine copies the new and changed files from an explicit list,
    moving every file it replaces into the same batch; folders that exist only at the
-   source are created — those a file the engine placed lies in are there already and are
-   not asked about, since on a remote each question is a request to the service. A
+   source are created — those a file the engine placed lies in, and those that arrived with
+   a folder moved whole, are there already and are not asked about, since on a remote each
+   question is a request to the service. A
    changed file that cannot be opened the engine's way is left out and keeps its previous
    copy; one that still fails in the engine has its copy moved
    back out of the batch. A changed file of the same size whose contents the engine
@@ -558,6 +577,20 @@ the source could not be read — is recorded at once. Each destination:
    read back oldest first by start time, runs that started in the same second in the
    order their records were written. The copy's throughput, which the next preview's
    estimate uses, counts the bytes found identical with the bytes copied.
+
+**A drive that goes away.** A drive the run works with — the source's, or a drive
+destination's — that goes away while the run works on a destination, as an unplugged disk
+does, ends that destination's pair `absent` and waiting where the run had not begun writing
+the backup there, and `interrupted`, the next run continuing, where it had
+(`drive-went-away`), its detail naming the drive; never `failed`, `stopped` or `completed`.
+History reads the first as `Drive went away`. What is weighed is what a missing drive causes:
+its folder unlistable or missing, a management file unreadable, an empty listing held as a
+first run, the engine failing, moves failing and changed files skipped one by one, or an error
+no one foresaw. The drive is known gone by a new scan that finds it absent, or by an error
+Windows gave saying the drive's root itself is not there, which it gives only while the drive
+is gone, so a drive back by the time of the scan still went away. A refusal, a marker naming
+another job, any other outcome, and any of these with both drives still there, are recorded as
+before; what a drive going away replaced goes to the diagnostic log.
 
 **Confirmation.** `preview` runs steps 1–3 without changing anything and without waiting
 for a turn — the cleanup is measured, not made, and listed with what it would delete, and
@@ -780,6 +813,20 @@ drive or a reached remote is there to copy to. On a remote:
   only one the service will not serve while it answers is one that cannot be read — a
   marker stops the pair as unreadable, a record stops it as one that cannot be read now,
   and a changed file is left out of the signature check.
+- **Several requests at once.** Each request to a service waits mostly on its latency —
+  about 1.4 s apiece on a OneDrive remote, measured on the development machine, where one
+  at a time a destination of tens of thousands of files took one and a half to two hours to
+  list. So the destination is listed eight folders at once, the copy uploads eight files at
+  once, and the renames that share no path with another rename, and the files moving into
+  versions on their own, are made eight at once (`run/apply.py`). A chain of renames and the
+  destination-only folders still go one at a time, and so does every move on a service that
+  may keep two entries of one name in a folder, where two moves at once could each make a
+  folder their paths need and leave two of its name; on a drive nothing changes. A pause
+  holds the requests and a cancel ends them between two, the ones begun finishing and
+  counted. A file's rename is two requests — whether its new name is taken, and the move,
+  which says when the file is gone — and a file's move into versions one, the listing having
+  said each is a file. Eight is the engine's own number for the requests it makes at once to look at a
+  remote.
 - **The version cleanup** deletes each expired batch whole through the engine, after the
   same fences; a remote that stops answering as the marker is read again leaves every batch
   (`the remote stopped answering: <reason>; nothing was deleted and the next run tries
@@ -1715,7 +1762,8 @@ selection, verifications and repairs among the runs. Its windows: the job editor
 preview and confirmation, the cancel dialog, run details, a start's details, the Verify
 dialog, verification details, the question before a repair, repair details, a
 destination's files not backed up, the preferences, choosing a remote's folder and where
-one is, import and export, the New group and Rename group windows, and the questions asked when
+one is, the encrypted remote made as a destination is added and its recovery details shown
+once, import and export, the New group and Rename group windows, and the questions asked when
 the job file cannot be used at start. Every window is the maintainer's decision. On
 2026-10-10 the maintainer decided the groups and acting on several jobs at once, as the
 bullet below describes, the question before a first backup, the first-run words and the
@@ -1755,7 +1803,10 @@ activity and for several, its left click and when it shows: it shows only while 
 works, and the window's unit shows it, in a process of its own. On 2026-11-03 the
 maintainer decided that it also stays, amber, while a reminder of a notice that asks
 something of the user stands, until the window is opened or the reminders are dismissed
-(*Reminders*, under *The run*).
+(*Reminders*, under *The run*). On 2026-12-13 the maintainer decided the encrypted remote
+made as a destination is added: *Encrypt it* in *Add destination*, the window that makes the
+remote and locks the configuration first where it is not locked, and the one that shows its
+recovery details once.
 
 - **A drive not attached.** Its items stay listed and are drawn grey (`#6D6D6D`, the grey
   Windows gives unavailable text, 5.2:1 on the list's white): a destination whose drive
@@ -1802,8 +1853,8 @@ something of the user stands, until the window is opened or the reminders are di
   turns into an up-down arrow over it and dragging it gives the list more or less of the
   window. Growing the window grows both, the list by three parts to the tabs' two. As the
   window closes it keeps its size, position, whether it is maximised, and the divider (as
-  the list's share) in the job file's remembered state beside the groups closed, unless the
-  file cannot be saved (read-only, or changed elsewhere). It reopens there: a place that no
+  the list's share) in the job file's remembered state beside the groups and jobs closed,
+  unless the file cannot be saved (read-only, or changed elsewhere). It reopens there: a place that no
   longer fits is shrunk to the working area of the monitor it overlaps most (the screen
   less the taskbar) and moved wholly onto it, the main monitor taking the place of one no
   longer attached; with nothing usable remembered it opens at its content's size.
@@ -1911,7 +1962,9 @@ something of the user stands, until the window is opened or the reminders are di
   destination selected previews that destination alone, titled `Preview: Photos -> 2`, and
   its run buttons run it alone — and the destination
   buttons other than *Verify...* one destination; History shows whatever the selection
-  reaches (below). Which groups are closed is remembered as the window closes.
+  reaches (below). Which groups and which jobs are closed is remembered each time one is
+  opened or closed, so a restart of the machine or a window ended otherwise loses none of
+  it; the list opens each as it was left, and one never closed opens.
 
 - **Every activity's state.** A destination being verified reads how far the pass has
   compared, by bytes rounded down (by files when the pass has no bytes): `Verifying 42 %`,
@@ -2216,8 +2269,15 @@ something of the user stands, until the window is opened or the reminders are di
   at most two-thirds of the screen's height; the sections scroll inside it and *Save* and
   *Cancel* stay below them, and a check appearing as the user types does not grow it past
   that, nor at all once the user has resized it: from then on it keeps the size they gave
-  it. The source of a job that has run is not editable (`A job that has run keeps its
-  source.`), and a destination is never moved in place.
+  it. The source of a job that has run stays editable (the maintainer's decision,
+  2026-12-14), though its next run then makes each destination's backup a copy of the new
+  source: while the job keeps a destination a run may have written to, *Checks* says so as
+  soon as the source differs, ahead of the other warnings, and *Save* asks first (*Change
+  source* or *Back*, Back the default), naming the old folder and the new, what moves into
+  versions, when deleting old versions would delete it and that the next run may start by
+  itself. Whether the job has run is read again at the save, so a run that ends while the
+  editor is open still counts; a folder moved whole, its files unchanged, copies nothing
+  again. A destination is never moved in place.
   A folder is typed or chosen, and a typed one is read as the command line's `add` reads
   its paths — spaces and one pair of double quotes around it dropped, as Explorer's *Copy as
   path* adds them — so a wrong path is refused in the same words. The source's field takes a
@@ -2241,7 +2301,43 @@ something of the user stands, until the window is opened or the reminders are di
   named the line says so, and where it holds none `The configuration holds no remote.`
   *Browse...* of a remote, `Choose a folder of cloud:`, goes into a folder by a double click
   or Enter and out by *Up*, and *Choose this folder* takes the folder shown, made yet or not
-  (`This folder does not exist yet.`). A job with a remote destination, added or opened, has
+  (`This folder does not exist yet.`). Beneath the remote, *Encrypt it* waits, and *Add* with
+  it, while the engine is asked, once per remote and on a thread, whether the remote chosen
+  encrypts (`Asking whether it encrypts...`): it is then ticked where it does not, not
+  offered where it does (`It encrypts already.`), and offered unticked where the engine could
+  not tell
+  (`Whether it encrypts could not be asked: <why>.`). Ticked, the folder typed is one of the
+  encrypted remote to be made (`A folder of the encrypted remote, made by the first
+  backup.`), the remote's *Browse...* is disabled, and *Add...* opens *Encrypt backups on
+  cloud* (*An encrypted remote made on request*, under *The engine*): `Name`
+  (`cloud-encrypted`), `Lies over` `cloud:` and a folder (`MirrorHold`), *Passwords* — `Make
+  its two passwords, long and random`, or `Type its passwords:` with *Password* and *Salt
+  password* —, and, only where the configuration was found unlocked as the window opened,
+  *Lock the rclone configuration*: *Remember its password* with its new password typed twice,
+  or *A command prints it* with the command. The window asks the engine as it opens, on a
+  thread (`Asking the engine about the configuration and cloud...`), whether the configuration
+  is locked and what it would refuse; *Make it* is enabled once that answer is in and the
+  fields pass every check the job file can make — a destination of the job not saved yet among
+  them — the line above the buttons saying what is wrong or still to type, else `Backups go
+  to cloud-encrypted:Backups.` *Make it* works on a thread, the window not closing meanwhile:
+  `Ending this window's engine...` — *Add destination*'s session is ended and every other
+  engine the editor's windows started on the configuration waited for, its looks at the
+  job's remote folders among them, since an engine that read the configuration before then
+  writes it back as it read it —, `Checking the configuration and cloud...`, where a job file that
+  changed since the window read it refuses the lock before anything is locked, `Locking the
+  configuration...`, its settings saved to the job file by the window's own thread while the
+  lock is held, and `Making the encrypted remote...`. A refusal is said in
+  the line, the core's remedies in the window's terms (File > Preferences for its commands),
+  and the window stays open; *Add destination*'s session is opened again as the user comes
+  back to it. Once the remote is made, *Keep these somewhere other than this computer* shows
+  its recovery details once, in a fixed font, with *Copy* and *Save as...* (UTF-8, `<name> -
+  keep elsewhere.txt`), and closes — *Done*, the window's close or Escape — only once *I have
+  kept them somewhere else* is ticked; the folder typed is then added as a folder of the new
+  remote and *Add destination* closes. A refusal that comes once the engine was asked to make
+  the remote shows that window too, the refusal above the details, and adds nothing. A later
+  backup to the same account chooses the encrypted remote itself in the list: nothing records
+  what a remote MirrorHold made lies over, which the engine does not say. A job with a remote
+  destination, added or opened, has
   the engine asked about it once, on a thread: `Asking the engine about the remote folders...`
   stands in *Checks* and *Save* waits for the answer, so that a remote the core refuses is
   refused when the job is made. Removing the destination forgets the answer, so adding it
@@ -2520,7 +2616,12 @@ process — which opens the configuration with it to verify it, ever open it: th
 password reaches no command line, no environment variable, no log and no other file. A
 password Windows alone remembers is lost with the account's protection keys — when an
 administrator resets the account's password, for one — so both tell the user to
-keep it elsewhere too.
+keep it elsewhere too. A password `encrypt` locks the configuration with, where the user
+chooses to have it remembered, takes the same path: sealed on trial, handed to the engine
+by the `unlock` command reading the trial, and taken up as the remembered one once the file
+is locked with it. An encrypted remote's own passwords are kept nowhere by MirrorHold:
+they reach the engine in one request to its remote control, and the user once, printed to
+standard output and never to a log.
 Only there does this folder's `.gitignore` (`/Config/`, `*.log`) keep them out of version
 control. A history or log the window saves goes only where the user chooses, and is
 the user's file from then on: it carries the same paths. Tests never use the live store: each names a store in a temporary folder, and
@@ -2599,12 +2700,17 @@ folder as its destination, with its backup directory on the same remote, and lea
 `--no-traverse` out: on a remote each lookup the flag makes is a request, two for every
 listed file, while without it the engine lists only the folders the list names (measured
 against the engine's own S3 server: 102 lookups for 50 listed files with the flag, 52
-lookups and 6 listings without it). Every other operation goes through one engine per
+lookups and 6 listings without it). It uploads eight files at once rather than the engine's
+default four. Eight is the engine's own number for the requests it makes at once to look at a
+remote, and a small file's upload is mostly the service's latency: on the development
+machine a OneDrive destination took about one and a half small files a second through four.
+Every other operation goes through one engine per
 session (`mirrorhold/engine/remote.py`), started as a remote-control server
 (`rcd --rc-serve`), its configuration named and its credentials passed as a transfer's
-are: a remote's features, its free space, a folder's listing or a file's entry — folder by
-folder, with sizes, times and the fingerprints the service keeps, every kind or only the
-kinds asked for, its progress told after each folder — a file's leading bytes, its whole
+are: a remote's features, its free space, a folder's listing or a file's entry — a tree
+folder by folder, eight folders asked for at once, with sizes, times and the fingerprints the
+service keeps, every kind or only the kinds asked for, its progress told before each folder
+is asked for — a file's leading bytes, its whole
 content or its content read as a stream, writing a small file, moving a file or a folder
 within the remote, making a folder, deleting a file or a folder whole, and removing a tree's
 empty folders, a folder holding a file left with it; and the fingerprint of a file of this
@@ -2625,6 +2731,36 @@ local remote asked about a folder not made yet reports no free space (measured),
 then not judged. A request the engine gives no whole answer to — not reached, or broken
 off — is told apart from one the service answered with a refusal, so a space that could not
 be asked is never read as one the service does not report.
+
+**A service's own versions.** OneDrive for Business and SharePoint keep an earlier version of
+a file, as large as the file and counted against the account's storage, for every change made
+to it. The engine moves a file there by one request that moves it with its times and a second
+that sets its time again, so on a OneDrive for Business destination of the development machine
+nearly every file a run had moved file by file — renamed, or moved into versions by the core or
+by the copy's backup directory — stood with two earlier versions as large as itself, while a file
+uploaded and never moved stood with none, and a folder moved whole, one request on the folder,
+had left its files as they were (measured on 2026-12-07; the last read from a versions batch,
+not from a move made to measure it). Every start that changes a remote — the copy onto one
+and a session — therefore passes `--onedrive-no-versions` (`NO_SERVICE_VERSIONS` in
+`mirrorhold/engine/rclone.py`). With it the engine, once it has set a file's time — the last
+step of every move it makes there — or uploaded a file, asks the service for the file's
+versions and removes every one but the current, whoever made them (read in the engine's
+v1.75.1 source, its OneDrive backend): a file renamed, moved into versions or back, given its
+time by the copy, or written over — the job's definition, which every run writes again — keeps
+only its current version. That costs one request more for every file uploaded, and one more
+and one for each earlier version for every file moved or given a time. Every other kind of
+remote ignores the option, and an encrypted remote over OneDrive hands it to the OneDrive
+beneath. OneDrive Personal cannot remove versions (the engine's documentation), and there the
+engine says so of a file that has one: after a move or a time, which stand, in its log; after
+an upload over a file, as a refusal though the upload is complete, which a session reads as the
+file written. Each file whose versions the service kept is counted — a copy's from its log, a
+session's from its own, a refusal its remote control also logs counting once, as the
+request's answer (measured: the remote control logs a request it refuses) — the first a
+session meets is written to the diagnostic log, and a run's pair adds one error saying how
+many files it moved or gave a time kept theirs, and why; its outcome does not change. A move
+made under the option, whether a move on OneDrive Personal leaves a version there, and whether
+the service keeps what the engine removes in a recycle bin for a while, are not measured on the
+service.
 
 Measured against the engine's own S3, WebDAV and SFTP servers on the loopback address and
 its local and encrypted backends (`tests/test_engine_contract.py`, on the development
@@ -2688,6 +2824,62 @@ by reading the file, so a verification asks for the one kind it compares. For a 
 program does not compute, the engine's fingerprint of a file of this computer agrees with what a local
 remote lists for its copy (`tests/test_remote_maintenance.py`).
 
+**An encrypted remote made on request** (the maintainer's decision of 2026-12-13;
+`mirrorhold/remotes/encrypt.py`; *Encrypt it* in the window's *Add destination*, under *The
+GUI*, and the `encrypt` command). The one change MirrorHold makes to
+the user's rclone configuration, besides locking it first. The engine makes a remote of
+rclone's `crypt` kind through a session's `config/create`, told that the passwords it is
+given are plain and to ask nothing: measured on the development machine, 2026-12-13, it
+writes the remote into a locked configuration and locks the file again, with neither
+password nor setting in clear, lists the remote at once, answers an empty state and error,
+and logs nothing of what it was given at its default level. The remote is named
+`<remote>-encrypted` unless the user names it otherwise, and a name the configuration holds
+already is refused, never written over. It lies over a folder of a remote the configuration
+holds, `MirrorHold` at its top unless the user names another, which holds nothing yet: never
+the remote's top, nor a folder that holds files already, whose names it would read as names
+it cannot decrypt — another encrypted remote's among them, its passwords mixed with a second
+set; never a remote that encrypts already; never a folder that holds or lies inside a
+destination of the job file, whose runs would take the encrypted files for their own. File and folder names are encrypted and
+written in base32768. OneDrive caps a path at 400 characters (rclone's OneDrive
+documentation). Measured on the pinned engine, rclone's default base32 makes every name of
+up to 15 bytes 26 characters long, where base32768 makes it 9, and 18 for up to 31 bytes.
+Over a tree of code and documents on the development machine, no path would pass the cap
+in base32768, and nearly half would in base32. Its two passwords are 24 random bytes each,
+written in 32 characters, unless the user types their own, and never the same: the second
+salts the first, as rclone advises. A password the user types, and the folder, may hold no
+double quotation mark, backslash or typographic single quote: Windows PowerShell 5.1 hands
+the first two to a program mangled where they meet the quotes it adds, and reads the last as
+quotes of its own, so the command given back would make a remote that cannot read the
+backups. A remote that does not encode the 10-byte name `mirrorhold` in 9 characters once
+made is reported, as one that did not take its settings. The passwords and settings are
+given back once, to keep somewhere else, with the rclone command that makes the remote
+again — beside a refusal too, once the engine was asked to make it, since it may stand:
+measured, a remote made from them in another configuration encrypts every name alike.
+Every check that changes nothing — the job file's, then the engine's — comes before the
+configuration is locked or a password asked for.
+
+rclone keeps a remote's passwords obscured, so an encrypted remote is made only in a
+locked configuration. A configuration that is not there is refused: measured, the engine
+lists a missing file's remotes as none, exit 0, and `config encryption set` writes a new
+locked file in its place. Where the file opens without a password — the engine lists its
+remotes given no unlock — `encrypt` locks it first with `config encryption set`, its new
+password printed to the engine by the unlock the user chose: their own command, or this
+copy's `unlock` reading a password sealed on trial, taken up as the remembered one once the
+file is locked (*Runtime files and privacy*). The settings that open the file are saved to
+the job file before an activity can be admitted. Measured, 2026-12-13: an engine that
+opened the configuration before it was locked holds it as it read it, and when it writes
+the file again — as it does on renewing a service's sign-in — it fails to read the locked
+file, says so, and writes its own copy, unlocked and without the remote added since. So
+each change is made under the admission lock and refused while any run, verification or
+repair in progress names a remote, at work or waiting, holds a claim that cannot be read,
+or has not yet made its first attempt at its turn: each opens the configuration with the
+unlock it read as it started. Locked with a command where a password was remembered, the
+configuration's remembered password goes, as choosing another unlock makes it go. A
+preview or a look takes no turn here, as everywhere: the window ends its own engine sessions
+before it locks or writes the file, and the user lets a preview end first — and, for the
+command, closes the window. MirrorHold records nothing of the remotes it makes; a later
+destination on the same account names the encrypted remote itself.
+
 Measured about names (`tests/test_engine_contract.py`, `NameTest`): with its default
 local encoding the engine reads the fullwidth characters it uses as stand-ins (colon,
 question mark, asterisk, vertical line, quotation mark, angle brackets, reverse solidus,
@@ -2728,7 +2920,16 @@ for the configuration's password without showing it — refused for a configurat
 opens without one — seals it beside the remembered one and opens the configuration with it,
 taking it up as the remembered password and choosing it as the unlock only when that opens,
 the one remembered before standing when it does not or when the new seal cannot be read
-back), `password clear` (forgets it, the unlock then none), and `unlock [--seal FILE]` (prints
+back), `password clear` (forgets it, the unlock then none), `encrypt REMOTE[:FOLDER] [--name
+NAME] [--own-passwords] [--lock remembered | --lock command --lock-command PROGRAM ARG ...]`
+(makes an encrypted remote in the configuration, *An encrypted remote made on request*,
+under *The engine*: over `MirrorHold` at the remote's top when no folder is named, named
+`REMOTE-encrypted` when no name is; its passwords made, or each asked for twice with
+`--own-passwords`, and printed once with its settings and the rclone command that makes it
+again; a configuration that opens without a password refused unless `--lock` locks it
+first — `remembered` asking for its new password twice and remembering it, `command` taking
+what `--lock-command`, the rest of the line, prints — its unlock then saved; a configuration
+locked already left as it is), and `unlock [--seal FILE]` (prints
 the remembered password: what the engine runs as the password command; `--seal` prints
 instead the password on trial in that file, as `password set` tries it; choosing another
 unlock, or another configuration while the password is remembered, forgets it too);
@@ -3030,7 +3231,7 @@ file states, and tests that follow the program's own path end to end. Its conven
 | `test_survey.py` | The survey's counts and its line's words, a count of one in the singular; links not followed, drive-root artefacts and offline files left out, folders whose names end in a space or a period walked; the entry classifications |
 | `test_wording.py` | A count with what it counts: one in the singular and every other count, none included, in the plural, an irregular plural, thousands separated or not, a word agreeing with a count; a run's line counting what it left and its cleanup, a verification's line counting one file of one, and the Runs tab counting one entry listed |
 | `test_validation.py` | Every refused, warned and noticed case, by code; what lies inside a destination, by its path there; the three refusals that look at this computer — a file as the source, a file as a destination (one not made yet left to its run), a destination that is itself a folder Windows or this tool needs (a folder of its own inside one allowed) — and a context built from its fields alone looking at none; a destination in a synchronised folder by what the cloud does with it (refused where the folder is kept on every computer, noticed where the cloud keeps a copy, protected strictly inside either way), a folder found by its volume named where it lies now, a list that could not be read noticed at each present destination, and the notices a preview shows beside each destination; a remote destination from what the engine said of it — the configuration not named or unusable, a remote it does not hold and a service's refusal refused, the capability floor (times of two seconds or finer, a move or a copy within), a remote not reached or not asked noticed, one that does not encrypt noticed in every preview, a file where its folder is named refused, free space judged only where reported — and remote folders overlapping by remote and folder, never with a drive's |
-| `test_engine_adapter.py` | Engine location, version pin, environment, windowless start; the configuration a start names — `--config ""`, or the user's file never asked a password for, with its password command spelled as the engine's list reads it; the remote control given only a hash of its password; a remote folder as the engine names it; a web address's query removed from an engine message; the engine's times read to the nanosecond; a configuration's failure told without advice that cannot work; a transfer's command for a drive and for a remote, and its log read whichever side its objects lie on, all with no engine started |
+| `test_engine_adapter.py` | Engine location, version pin, environment, windowless start; the configuration a start names — `--config ""`, or the user's file never asked a password for, with its password command spelled as the engine's list reads it; the remote control given only a hash of its password; a remote folder as the engine names it; a web address's query removed from an engine message; the engine's times read to the nanosecond; a configuration's failure told without advice that cannot work; a transfer's command for a drive and for a remote, and its log read whichever side its objects lie on; the option a copy onto a remote and a session take so a service keeps no earlier versions of what the engine changes, and the files whose earlier versions a service kept counted from a copy's log, from a session's and from a write's refusal, none of them a failure, all with no engine started |
 | `test_fetch_engine.py` | Obtaining the engine without the network: a release file put in place only when both digests match, nothing else left; members outside its release folder, a missing executable and a damaged zip refused with nothing left; a download through an opener in memory, naming the tool, made once, and a failed one leaving nothing; an engine in place left alone, or refused when it is another; the pinned executable digest against the engine in `vendor/` |
 | `test_release_build.py` | The release tooling without the network and without its inputs: the icon `mirrorhold/icon.py` draws (every size, bitmaps below and PNG for the largest, the small sizes on the pixel grid with the two blocks mirrored, the smallest showing both, drawn the same every time); each input pinned by a digest and accepted only with it; fetching an input (downloaded once and then left alone, taken from a folder holding a copy, another content refused with nothing left, a tampered one in place refused); the release label and the time every file of its zip carries; the launcher's file properties, and the launcher compiled into a release folder starting its interpreter when started directly, through a junction to the folder (keeping the junction's name) and through a symbolic link to the file (finding the release the link leads to; Windows), and in a folder too long as named starting it by the folder's 8.3 name, or, where no name of it is short enough, saying why and starting nothing (Windows); the compiler's stamps in the launcher settled, one source compiled twice with one label making one file dated by the label and another label another identifier, and a file whose stamps cannot be settled — a debug directory, a strong name, a checksum, truncated or empty — refused (Windows); what of pywin32 a release keeps; a documentation page's section as text, the engine's licence from its README, the notices naming each component and carrying each licence once; the ledger's tests, failures read in both unittest spellings, a build needing exactly the ledger's failures, a test the ledger marks as red only sometimes accepted failing or passing beside any other difference still refusing it, a mark spelt otherwise and a test named both ways refusing it, and the ledger in the folder naming no test both ways; one folder making one zip whatever its files' times, its files at the zip's top level, a file naming the build folder found in any spelling, the sums; a commit's tree read from a git repository made in a temporary folder, without its export-ignored paths or later changes; MirrorHold's part of the build composed with the shared core (what it ships, its pinned inputs beyond the runtime's — pywin32 and Inno Setup's installer —, its suite, its one step after the zip, the setup program, every path it names present), the setup program's step with a stand-in for its compiler (the compiler unpacked by the installer's portable mode into a folder deleted with the build, the commit's script compiled over the assembled files with the label, the date every file carries and the licence's copyright line, the zip and the assembled files left as they were; a compiler that writes nothing or does not end, an installer that does not unpack, saying what it said, and a step that changes the zip each refusing the build), the setup script itself (installing for the user alone into one folder under one identity, no Start menu entry or registry value of its own, every file of the release dated the first day of the label's month, and each command it asks the program one the command line takes), a pinned input sharing another's file name in any case refusing the build before anything is written, the core's release label being the build record's, and an asset after the zip accepted only as a file beside it under a name of its own in any case; the file names the build writes being those the window reads |
 | `test_cli.py` | Every command in process against volumes mapped onto temporary folders, `status` with files found identical, files being compared, a verification of new copies named so, what a waiting run or verification waits for — the drive they share and its place in line too —, a run starting and one waiting for its turn, and a live activity whose status cannot be read, listed, named by what waits for it — one never read as a run, verification or repair — and reached by a request naming it, included, `jobs` listing the jobs in the window's order and naming a job's group, and an export and import carrying it; `add` refusing a file as the source, a file as a destination and the job file's folder as a destination, saying why and saving nothing; `run --first-backup` through the engine (a held first run saying how to give it, refused unattended or with a ticket, a folder holding something still waiting for a preview); a preview leaving what a folder holds unless asked to move it, and saying when moving is not offered; a folder another job left taken over through `preview --take-over` and its ticket, the command suggested only where it can be taken over; a destination in a folder a cloud client keeps a copy of noticed by `add` and in every preview, and a list of synchronised folders that could not be read said in the preview; a preview naming the removals that reappeared after being moved into versions apart from the others, with when they were moved and the cloud client keeping a copy of the folder; a save over a job file changed while the command ran refused, a job file another program holds and a request a run's control file does not take reported in words, a command that fails unforeseen saying so in one line and logging its traceback; the diagnostic log (what was said, a failure whole, nothing outside an open log, its bounds in size and in number) and its marks: read back as they are written, a log whose process ended without a word and one written before marks, every log saved as one text, a logged command marking what it was given, what it resolved — with the numbers of the destinations it was given by marker — and why it could not start, a job file another program holds as that reason, a run that ran marking its run and no failure, an automatic start that could not start keeping why; why Windows refused a notice written to the log of an unattended run, printing nothing, and of an automatic run that ran or could not start, no run record naming it; `resolve` printing each destination's marker identifier, and a preview of a destination named by a prefix of its marker, one naming no destination's marker refused and one named both by number and by marker a usage error; `next` moving a waiting run and refusing what does not wait and a verification, and `status` saying what one taking its drives back waits for; one end-to-end run of `python -m mirrorhold` on the real volume source |
@@ -3042,7 +3243,8 @@ file states, and tests that follow the program's own path end to end. Its conven
 | `test_remote_runs.py` | Runs and previews onto a remote through the pinned engine, against its S3, WebDAV and SFTP servers on the loopback address and its local and encrypted backends, in a throwaway configuration: a first backup and the next run on every backend planning nothing again, renames, removals and replacements moving into the batch on the remote, a drive destination beside a remote one backed up as before, and, while another activity reaches a remote, backed up first while the remote one waits for the configuration's turn and is then reached through a session of its own; a held run and the preview that confirms it; the command line's words for a remote, its free space unknown and a first backup, and a confirmed preview's run; a remote whose server does not answer recorded absent, a locked configuration refused with why and unlocked by the user's command, a remote the configuration does not hold refused; a name the remote cannot keep failing alone, names the plan cannot tell apart stopping the pair, a remote that stops answering failing the pair — at its marker, a shared destination's record, its changed files' leading bytes or its space said as before any of the plan was applied, at a write said with what was done recorded — and the next run converging, a record or a changed file the remote will not serve while it answers told apart from it (the pair stopped as its record cannot be read now, the file left out of the signature check), a preview of a remote whose space cannot be asked saying the remote failed, a free space reported without a total judged; the engine's leftovers removed (local and SFTP), what reappeared after a move into versions named, a first run onto a folder holding files leaving them and sharing it; expired batches deleted on the remote and what the service may keep said (S3 and local); a scheduled run; no file the runs write holding a secret of the configuration. Without the engine: which destinations an arrival runs, the gate on a free space reported or not, what a record says the service may keep and a record older than schema 5 saying nothing, the preview's space counting the cleanup only where the service frees it, and the notice's low space at the remote |
 | `test_remote_maintenance.py` | Verification and repair of a remote through the pinned engine, against its S3 and WebDAV servers on the loopback address, a local remote and encrypted remotes over a local folder and over the WebDAV server, in a throwaway configuration, no copy on the remote opened for reading where a fingerprint serves: S3 verified by MD5 and a difference planted at the source found, a difference planted on a local remote found, a pass of new copies building on a full one, a repair reading its new copy back by its fingerprint; a remote keeping no fingerprint read on both sides and repaired, a copy listed with no fingerprint read and counted; an encrypted remote compared by its encrypted form, a difference found and repaired, one over a service keeping no fingerprint read instead, many files checked in batches by files and by entries, the cursor passing each batch whole; `verify`, `repair` and `history` saying how a remote was compared; a remote that cannot be reached not verified, saying why; a remote that stops answering as its marker or a shared destination's record is read ending a verification and a repair as the remote stopping, and a record it will not serve while it answers one that cannot be used; the engine's fingerprint of a kind this program does not compute agreeing with a local remote's. Without the engine: the verification record's schema 3 and older records read as read in full, the throughputs by measure, the estimate's rates for a remote read by download, the fingerprint kind preferred, a remote destination reminded of its full verification, the engine's check read alike by a verification and a repair, and a copy that still differs on a remote in a remote's words |
 | `test_remote_window.py` | The window's logic through the pinned engine, against its S3 server on the loopback address, a local remote, an encrypted remote and a WebDAV remote whose server does not run, in throwaway configurations: the editor's checks on what the engine says of a job's remote destinations; the preferences' check of a configuration and its password remembered only when it opens it, a wrong one kept nowhere; a remote's folders browsed through one session; a preview of a remote in words, reached and not; the job list and a run's details read back from real runs' records. Without the engine, the run record's schema 6: a record's round trip, older ones read and a newer one refused |
-| `test_run.py` | Through the engine on temporary folders, each of the run's promised outcomes as an injected event: first run, a first backup with its confirmation (into a folder not made yet and an empty one; lapsing on a folder holding a file or an empty folder, nothing written; never unattended or with a ticket), adoption, each destination's switch (a run naming none serving those switched on, one named running whatever its switch, an unattended run never serving one switched off, and with every one off an unattended run doing nothing and a run of the job refused), a first run leaving what a folder holds by default and moving it when asked, the choice made after the preview, a folder another job's marker names taken over only through a preview asked to take it over and the run its ticket confirms — both answers offered, the other job's marker, record and definition moved into versions and its versions left, a destination removed and added again taken, a folder a job of the job file has as a destination never, a run taking over only the marker its preview found, a run without the ticket never — and a ticket's `takes_over` written only for such a pair, read back and refused when malformed, no choice where nothing is left, a confirmed first run the folder outgrew waiting whole, later runs of a shared destination (what appears beside the job's own entries left, what is put inside them mirrored, a left file the source comes to hold replaced), a shared destination whose record was lost waiting untouched for a review and, confirmed, leaving what is there, keeping the lost record in versions and making it again, and one whose record another program holds stopping untouched, folders no run touches (another job's source, the job file's folder: moving not offered, a whole destination and a source reaching the folder stopping the pair, its words saying that excluding the folder leaves it where it is; excluded — itself or a folder holding it — stopping neither and left as it is, a folder holding it staying when the source drops it while its other files move into versions, and a folder excluded only in part, or a source file where a folder holding it lies, still stopping the pair), a file as the source, a file as a destination (a first backup too) and the job file's folder as the destination stopping the run, versions batch, absent and foreign destinations, unlistable folder, held files, killed engine, the four mass removals and a lost signature held, a one-file job held at its default share and updating by itself with the share hold off, renames, pause, graceful and immediate cancel, a dead run recorded; files a run moved into versions that reappear — named by the preview where path, size and time equal their copy in the newest batch (not a copy that differs, nor one put back from an older batch), moved into versions again and counted toward the holds, the cloud client keeping a copy of the folder named — and, without the engine, the newest batch found by its name and counter and only its folders holding a removal read; runs at the same time, the choice set to let runs on one drive work together — two on disjoint folders copying together, a second run of one job and a run whose destination lies in another job's source waiting, a waiting run cancelled, a paused run blocking only the runs it conflicts with, waiters starting oldest first, two runs never overcommitting one drive's free space, a waiting run surviving the job file saved by another process, a run publishing the destinations it serves, a waiting run of some destinations keeping them when the job is reordered and refused when one is removed —; runs on one drive at the default — one after the other, each later one naming whom it waits for, the drive and its place in line, a run on other drives copying beside them, two volumes on one disk one drive, and, always one at a time chosen, two jobs on temporary folders of the system drive through this machine's real volume source; an engine making no progress for the bound ended — each figure that moves counting as progress, a pause and time asleep not counted, figures that cannot be read none, a cancel asked for staying a cancel — and one frozen from outside failing its pair, the next run completing; a first backup stopped part-way continued by the next run without asking; a run that fails outside a pair recording each destination and logging why; a tree of empty folders named with a trailing space or period removed rather than moved; names and roots with stand-ins backed up, names left out and reported, a folder holding one staying with it, an adoption over identical files, a graceful cancel ending a comparison, pause and cancel while listing (the pause asked while the run waits its turn) and while changed files are checked, a file the engine passes over; an engine outliving its core; the command line end to end; a launched run outliving the process that started it, and the arguments of one of some destinations naming them by marker; a run and a preview of destinations named by marker, each found wherever the job's order puts it, a marker the job does not hold refused with nothing run, and destinations named both by number and by marker refused; a pause letting what shares only its drive start and a resume waiting for that to end, the copy whole, a run of one job never passing a paused run of that job, a waiting run moved to the front going before those queued earlier, an unattended run that waits ending when its job no longer runs by itself, and an engine that could not be resumed staying shown as paused; a run's destinations one at a time at the default — one whose drive another holds left for later and backed up once it is free, out of their order, the run meanwhile waiting with its pair cleared and saying whom it waits for, another job's run on the run's other drive working while it works on one, a run of its job moved to the front waiting for one between two of its destinations, a cancel while it waits between two recording the rest cancelled, and the run holding nothing as it asks again and withdrawing its claim as it stops |
+| `test_encrypt_window.py` | The window's logic for an encrypted remote made as a destination is added: *Encrypt it* as the engine's answer about the chosen remote stands; the window's fields read by the checks that need no engine, a destination of the job not saved yet among them, passwords typed checked and printed nowhere; the core's refusals in the window's words, every remedy it names in the command line's terms included; work handed to the window's thread, and a wait that nobody takes up ended; the recovery details written as a file; how the configuration is opened saved alone, and refused once another program saved; the window's engines counted while they live and waited for; and, through the pinned engine in a throwaway configuration, whether a remote encrypts, a session and a look counted and let go, the check as the window opens, and *Make it*: the window's own engine ended first, the configuration locked and its settings saved, the remote made, a configuration locked already left as it is, and a refusal before the lock, a lock not chosen, a job file that could not be saved now and a lock whose settings cannot be saved each said and leaving nothing made |
+| `test_run.py` | Through the engine on temporary folders, each of the run's promised outcomes as an injected event: first run, a first backup with its confirmation (into a folder not made yet and an empty one; lapsing on a folder holding a file or an empty folder, nothing written; never unattended or with a ticket), adoption, each destination's switch (a run naming none serving those switched on, one named running whatever its switch, an unattended run never serving one switched off, and with every one off an unattended run doing nothing and a run of the job refused), a first run leaving what a folder holds by default and moving it when asked, the choice made after the preview, a folder another job's marker names taken over only through a preview asked to take it over and the run its ticket confirms — both answers offered, the other job's marker, record and definition moved into versions and its versions left, a destination removed and added again taken, a folder a job of the job file has as a destination never, a run taking over only the marker its preview found, a run without the ticket never — and a ticket's `takes_over` written only for such a pair, read back and refused when malformed, no choice where nothing is left, a confirmed first run the folder outgrew waiting whole, later runs of a shared destination (what appears beside the job's own entries left, what is put inside them mirrored, a left file the source comes to hold replaced), a shared destination whose record was lost waiting untouched for a review and, confirmed, leaving what is there, keeping the lost record in versions and making it again, and one whose record another program holds stopping untouched, folders no run touches (another job's source, the job file's folder: moving not offered, a whole destination and a source reaching the folder stopping the pair, its words saying that excluding the folder leaves it where it is; excluded — itself or a folder holding it — stopping neither and left as it is, a folder holding it staying when the source drops it while its other files move into versions, and a folder excluded only in part, or a source file where a folder holding it lies, still stopping the pair), a file as the source, a file as a destination (a first backup too) and the job file's folder as the destination stopping the run, versions batch, absent and foreign destinations, unlistable folder, held files, killed engine, the four mass removals and a lost signature held, a one-file job held at its default share and updating by itself with the share hold off, renames, pause, graceful and immediate cancel, files a run moved or replaced on a service that kept their earlier versions though asked to remove them, counted in one of the pair's errors with nothing else of the pair failing, a dead run recorded; files a run moved into versions that reappear — named by the preview where path, size and time equal their copy in the newest batch (not a copy that differs, nor one put back from an older batch), moved into versions again and counted toward the holds, the cloud client keeping a copy of the folder named — and, without the engine, the newest batch found by its name and counter and only its folders holding a removal read; runs at the same time, the choice set to let runs on one drive work together — two on disjoint folders copying together, a second run of one job and a run whose destination lies in another job's source waiting, a waiting run cancelled, a paused run blocking only the runs it conflicts with, waiters starting oldest first, two runs never overcommitting one drive's free space, a waiting run surviving the job file saved by another process, a run publishing the destinations it serves, a waiting run of some destinations keeping them when the job is reordered and refused when one is removed —; runs on one drive at the default — one after the other, each later one naming whom it waits for, the drive and its place in line, a run on other drives copying beside them, two volumes on one disk one drive, and, always one at a time chosen, two jobs on temporary folders of the system drive through this machine's real volume source; an engine making no progress for the bound ended — each figure that moves counting as progress, a pause and time asleep not counted, figures that cannot be read none, a cancel asked for staying a cancel — and one frozen from outside failing its pair, the next run completing; a first backup stopped part-way continued by the next run without asking; a run that fails outside a pair recording each destination and logging why; a tree of empty folders named with a trailing space or period removed rather than moved; names and roots with stand-ins backed up, names left out and reported, a folder holding one staying with it, an adoption over identical files, a graceful cancel ending a comparison, pause and cancel while listing (the pause asked while the run waits its turn) and while changed files are checked, a file the engine passes over; an engine outliving its core; the command line end to end; a launched run outliving the process that started it, and the arguments of one of some destinations naming them by marker; a run and a preview of destinations named by marker, each found wherever the job's order puts it, a marker the job does not hold refused with nothing run, and destinations named both by number and by marker refused; a pause letting what shares only its drive start and a resume waiting for that to end, the copy whole, a run of one job never passing a paused run of that job, a waiting run moved to the front going before those queued earlier, an unattended run that waits ending when its job no longer runs by itself, and an engine that could not be resumed staying shown as paused; a run's destinations one at a time at the default — one whose drive another holds left for later and backed up once it is free, out of their order, the run meanwhile waiting with its pair cleared and saying whom it waits for, another job's run on the run's other drive working while it works on one, a run of its job moved to the front waiting for one between two of its destinations, a cancel while it waits between two recording the rest cancelled, and the run holding nothing as it asks again and withdrawing its claim as it stops |
 | `test_live_sources.py` | Snapshots from a provider in memory: the decision per run (switched off, nothing to copy to, a drive that cannot have one, a drive holding others' snapshots, a failure, a snapshot made; beside others' snapshots, one made only with room to spare and none with too little or with the room unknown or unreadable; what is spare and what is wanted; the volume a WMI reference names); runs through the engine reading, judging and copying from the snapshot — onto a remote too, and no snapshot made while that remote cannot be reached —, a held file backed up through it, the snapshot kept through a pause and removed whatever the end, a dead run's snapshot removed by the next run and no other, a live run's kept, two runs making snapshots at once taking turns; a file's runs in a row (a cloud-only file never counted), records of runs started in the same second read back in order, the record's schemas, the notice; the provider's reading of Windows' answers and its administrators check; a device-path root, a device's own root included, listed and opened |
 | `test_maintenance.py` | Version cleanup without the engine (batches dated by their names, only the expired deleted, a junction inside a batch removed without touching what it points at, a batch or versions folder that is a link left alone, nothing without this job's marker, read-only files and folders, the preview's measure, a stop between batches, a batch holding folders whose names end in a space or a period deleted whole) and through the engine (a run deleting and recording them, none without cleanup, the preview listing them and the space check counting them, a run's space check measuring the drive once its cleanup is done, the free space recorded and announced when low); full verification on temporary folders (a clean pass and its date, a planted corruption found, entries not compared counted, a pass continued after an interruption and after its process died, a restart, pause and stop, giving way to a waiting run, working beside a run it does not conflict with and giving way to one that writes what it reads, verifications of two destinations at the same time (the choice set so), waiting for a run on one of its drives and giving way to a waiting run on one, refusals, a second verification of one destination refused, a dead verification leaving no run record, a drive removed during a pass leaving it unfinished and continued later, a side that comes back within its patience letting the pass finish and one that stays away ending the sitting in words, a stop ending a sitting whose read does not answer, its record held by another program and the job file saved by another process while it waits not ending it, drives that cannot be checked said in words, a finished pass dated by when it began, a shared destination's job's part compared alone — as its record has it, a name the source gained and a left entry it reaches not compared — and one whose record cannot be used refused); verification of new copies on temporary folders (only what no earlier pass found the same read and the rest counted unchanged, the destination's older lists removed, a copy damaged since it was read left to a full pass and one found to differ read again, no list making it a full pass — reading every file, or continuing the unfinished full pass and saying so — a pass made before lists were kept not built on, each kind continuing its own unfinished pass, a full pass finished since ending one of new copies, what a stopped pass found the same kept for its continuation); the list of verified copies on its own (fingerprints, a list written across sittings sorted each once with a torn entry dropped, an append that failed partway written again in its place, a list another program holds waited for (Windows), a finished pass's list read from its partial list, the list a pass builds on and those removed); the kind of pass a verification record keeps from schema 2 on, a schema-2 record read with it and a schema-1 record read as a full pass; a verification record met at the moment it is renamed over still read; a pass of new copies never dating the verification; the reminder, and the destinations a run's notice reminds of (those it backed up that are due, none after a failed run); a pass's estimate counting its files beside its bytes, and the rate a pass measures leaving each file's own cost out; the run record's current schema and older ones; the notices, a pass of new copies' among them, and a verification's `history` line, one differing file counted in the singular in each; the arguments that start a verification of new copies, naming its destination by marker; a destination named by marker verified at the number the job gives it, and one the job does not hold, or named both ways or neither, refused; `verify`, `verify --new-copies`, `verify --marker` by a prefix of the marker (a prefix too short refused, neither `--dest` nor `--marker` on a job of several destinations refused, both together a usage error) and `history` in process; a verification started as a process of its own on the real volume source, one finding its destination by marker with its log numbering it, and one that cannot start saying why in one line and in its log; paused, a verification freeing its drives and resumed, waiting for them |
 | `test_repair.py` | Replacing the copies a verification found to differ: the record's form, read back beside the store and on the destination, a schema 1 record read with no copy being replaced and a later schema passed over, what of a pass is pending and whether all of it is replaced, a running record whose process ended read as interrupted, a record met at the moment it is renamed over still read; the notice by the user's choices; a waiting repair's place before a waiting verification and after an earlier run, a working verification giving way to it, a dead repair leaving no run record; through the engine on temporary folders: the copies that differ replaced, their backup copies in a versions batch and the new copies read back identical, the verification's record unchanged and a verification again finding none; a copy changed since, gone from the source, excluded now, or whose source copy lost its signature left as it is, its backup copy untouched; a second repair taking up only what the first did not replace, and none starting once every listed copy is replaced, when the latest finished pass found none, or while a verification of the destination is in progress; a later pass that did not finish leaving the latest finished one to take up, and what an unfinished pass found so far never taken up; on a shared destination what its job does not own left; a copy inside another job's source or a synchronised folder left; a copy beneath a junction left (Windows); no room failing with nothing changed; a copy the engine cannot complete (a byte-range lock, Windows) keeping its backup copy, and recorded as in versions when that cannot be moved back; a copy step that raises, an interruption (one just after a backup copy moved included) and a stop each leaving no backup copy in versions unnamed — those not copied moved back, one that cannot be recorded as in versions, a copy completed before an error recorded as not read back; a process that dies while the backup copies move or while the engine copies, and a second interruption during the clean-up, each leaving a record that names the batch and every copy not settled, those copies unsettled once the repair no longer runs — said in its `history` line, counted in versions, and pending; the source read from a snapshot (a provider in memory); a stop before its turn recording nothing; `repair` and `history` in process with their exit statuses, `repair --marker` by a prefix of the marker wherever the job puts the destination and one naming no destination's marker refused; a destination the job does not hold by marker, or named both ways, refused; a repair started as a process of its own on the real volume source, and one finding its destination by marker |
@@ -3306,6 +3508,11 @@ metadata the eye cannot see.
   it lies over is in the configuration, which is never read, so the two are not refused as
   overlapping, and the marker, the holds and the first run's question still stand between
   them.
+- On OneDrive for Business and SharePoint a file's earlier versions go only when the tool
+  moves the file, writes over it or sets its time: those an earlier version of the tool left
+  on files nothing has touched since stay, counted against the account's storage, until the
+  user removes them, as the engine's own `cleanup` of a folder does, asking the service about
+  every file under it.
 - A run record this version writes is schema 7 (the files a first run deleted
   permanently), whatever its destination. An installed copy built before it — every release
   published before it included — passes such a record over, as it does any record it cannot read:

@@ -425,6 +425,286 @@ class RemoteCommandTest(TempDirTest):
         missing = replace(preferences, remotes=replace(preferences.remotes, configuration=None))
         self.assertEqual(gather(missing, self.store_path, [here]).state, SetupState.MISSING)
 
+    # --- an encrypted remote made on request -------------------------------------------
+
+    def answers(self, *typed):
+        """An ``ask_password`` that answers each prompt with the next of ``typed``."""
+        left = list(typed)
+
+        def ask(prompt):
+            self.asked.append(prompt)
+            return left.pop(0)
+        return ask
+
+    def encrypt(self, *args, ask=None):
+        out, err = io.StringIO(), io.StringIO()
+        code = main(["--store", str(self.store_path), "encrypt", *args], volume_source=self.volumes, sync_roots=(),
+                    out=out, err=err, ask_password=ask or self.answers())
+        return code, out.getvalue(), err.getvalue()
+
+    def opened(self) -> Configuration:
+        """The configuration as the job file now says it is opened."""
+        from mirrorhold.remotes.reach import configuration_for
+        return configuration_for(ConfigStore(self.store_path).load().contents.preferences.remotes, self.store_path)
+
+    @staticmethod
+    def recovery_command(out: str):
+        """The rclone command the recovery details print, split as PowerShell splits it."""
+        line = next(line.strip() for line in out.splitlines() if line.strip().startswith(".\\rclone.exe "))
+        words, word, quoted, i, text = [], "", False, 0, line[len(".\\rclone.exe "):]
+        while i < len(text):
+            c = text[i]
+            if quoted and c == "'" and text[i + 1:i + 2] == "'":
+                word, i = word + "'", i + 2
+                continue
+            if c == "'":
+                quoted = not quoted
+            elif c == " " and not quoted:
+                if word:
+                    words.append(word)
+                word = ""
+            else:
+                word += c
+            i += 1
+        return words + ([word] if word else [])
+
+    @needs_windows
+    def test_an_encrypted_remote_is_made_in_a_configuration_it_locks_first(self):
+        self.configured()
+        before = self.configuration.read_bytes()
+        area = (self.tmp / "cloud").as_posix()
+        code, _, err = self.encrypt(f"loc:{area}")
+        self.assertEqual(code, EXIT_REFUSED)
+        self.assertIn("the rclone configuration is not locked: rclone keeps an encrypted remote's passwords only "
+                      "obscured", err)
+        self.assertIn("--lock remembered", err)
+        code, _, err = self.encrypt("nowhere:Here", "--lock", "remembered", ask=self.answers(CONFIG_PASS, CONFIG_PASS))
+        self.assertEqual(code, EXIT_REFUSED)
+        self.assertIn("the rclone configuration holds no remote named 'nowhere'", err)
+        self.assertEqual(self.asked, [], "nothing is asked for, and nothing locked, for a remote that cannot be made")
+        self.assertEqual(self.configuration.read_bytes(), before)
+        code, out, err = self.encrypt(f"loc:{area}", "--lock", "remembered",
+                                      ask=self.answers(CONFIG_PASS, CONFIG_PASS))
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual(self.asked, [f"New password of the rclone configuration {self.configuration} (not shown): ",
+                                      "The same again (not shown): "])
+        self.assertIn("the configuration is locked; it is opened with the remembered password", out)
+        self.assertIn(seal.REMINDER, out)
+        self.assertIn(f"The encrypted remote loc-encrypted, in the rclone configuration {self.configuration}:", out)
+        self.assertIn(f"  lies over       loc:{area}", out)
+        self.assertIn("  names           encrypted, folder names too, in base32768", out)
+        password = next(l.split()[-1] for l in out.splitlines() if l.startswith("  password "))
+        salt = next(l.split()[-1] for l in out.splitlines() if l.startswith("  salt password "))
+        self.assertEqual((len(password), len(salt)), (32, 32))
+        self.assertNotEqual(password, salt)
+        text = self.configuration.read_bytes()
+        self.assertTrue(text.startswith(b"# Encrypted rclone configuration File"))
+        for secret in (password, salt, CONFIG_PASS):
+            self.assertNotIn(secret.encode(), text)
+            self.assertNotIn(secret, self.store_path.read_text(encoding="utf-8"))
+        layout = runtime_layout(self.store_path)
+        self.assertEqual(seal.remembered(layout.remote_password), CONFIG_PASS.encode())
+        self.assertEqual(list(layout.root.glob("*.trial")), [], "no password on trial is left behind")
+        settings = ConfigStore(self.store_path).load().contents.preferences.remotes
+        self.assertEqual((settings.unlock, settings.unlock_command), (Unlock.REMEMBERED, ()))
+        self.assertIn("remotes        loc, enc, dav, loc-encrypted", self.cli("remotes")[1])
+        code, out, err = self.add("loc-encrypted:Work")
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertNotIn("destination-not-encrypted", out)
+        from mirrorhold.engine.rclone import RemoteRoot
+        preferences = ConfigStore(self.store_path).load().contents.preferences
+        with reach.open_session(preferences, self.store_path) as session:
+            self.assertEqual([len(n) for n in session.encoded(RemoteRoot("loc-encrypted", ""), ["mirrorhold"])], [9])
+
+    @needs_windows
+    def test_an_encrypted_remote_made_again_from_its_recovery_encrypts_names_alike(self):
+        """The recovery details are whole: rclone alone, given them in a configuration of its
+        own, makes a remote that encrypts every name as the one made does."""
+        self.configured()
+        area = (self.tmp / "cloud").as_posix()
+        code, out, err = self.encrypt(f"loc:{area}", "--name", "sealed", "--lock", "remembered",
+                                      ask=self.answers(CONFIG_PASS, CONFIG_PASS))
+        self.assertEqual(code, EXIT_OK, out + err)
+        again = self.tmp / "again.conf"
+        again.write_text("[loc]\ntype = local\n", encoding="utf-8")
+        result = run_engine(ENGINE, self.recovery_command(out), configuration=Configuration(again), timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = ["a.txt", "Project Notes", "\u306a\u307e\u3048.docx", "x" * 100]
+        made = run_engine(ENGINE, ["backend", "encode", "sealed:", *names], configuration=self.opened(), timeout=60)
+        remade = run_engine(ENGINE, ["backend", "encode", "sealed:", *names], configuration=Configuration(again),
+                            timeout=60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertEqual(made.stdout, remade.stdout)
+        self.assertEqual(len(made.stdout.split()), len(names))
+
+    @needs_windows
+    def test_a_configuration_locked_with_a_command_names_the_command_as_its_unlock(self):
+        self.configured()
+        script = self.tmp / "pass word" / "unlock.py"
+        script.parent.mkdir()
+        script.write_text(f"import sys\nsys.stdout.write({CONFIG_PASS!r} + '\\n')\n", encoding="utf-8")
+        area = (self.tmp / "cloud").as_posix()
+        self.assertIn("--lock-command goes with --lock command",
+                      self.encrypt(f"loc:{area}", "--lock", "remembered", "--lock-command", "x")[2])
+        self.assertIn("--lock command needs the command", self.encrypt(f"loc:{area}", "--lock", "command")[2])
+        self.assertIn("--lock-command needs the command", self.encrypt(f"loc:{area}", "--lock-command")[2])
+        code, out, err = self.encrypt(f"loc:{area}", "--lock", "command", "--lock-command", sys.executable,
+                                      str(script))
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertEqual(self.asked, [])
+        self.assertIn("the configuration is locked; it is opened with command: ", out)
+        settings = ConfigStore(self.store_path).load().contents.preferences.remotes
+        self.assertEqual((settings.unlock, settings.unlock_command), (Unlock.COMMAND, (sys.executable, str(script))))
+        self.assertFalse(runtime_layout(self.store_path).remote_password.exists())
+        self.assertNotIn("type = local", self.configuration.read_text(encoding="utf-8"))
+        code, out, err = self.encrypt(f"loc:{(self.tmp / 'other').as_posix()}", "--name", "second", "--lock",
+                                      "remembered")
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertIn("the configuration is locked already", out)
+        self.assertEqual(self.asked, [], "a locked configuration's password is not asked for")
+
+    @needs_windows
+    def test_what_would_go_wrong_is_refused_and_leaves_the_configuration_as_it_was(self):
+        self.configured()
+        self.encrypt_configuration()
+        self.assertEqual(self.cli("password", "set", password=CONFIG_PASS)[0], EXIT_OK)
+        self.assertEqual(self.add(f"loc:{self.folder}")[0], EXIT_OK)
+        before = self.configuration.read_bytes()
+        area = (self.tmp / "cloud").as_posix()
+        refusals = {
+            ("enc:Here",): "enc encrypts already: choose it as the destination's remote",
+            ("loc:",): "name a folder of loc for the encrypted remote to lie over",
+            ("nowhere:Here",): "the rclone configuration holds no remote named 'nowhere'",
+            (f"loc:{area}", "--name", "enc"): "the rclone configuration holds a remote named 'enc' already",
+            (f"loc:{area}", "--name", "ENC"): "the rclone configuration holds a remote named 'ENC' already",
+            (f"loc:{area}", "--name", "loc"): "the encrypted remote needs a name of its own, not loc's",
+            (f"loc:{area}", "--name=-dash"): "not a remote's name: '-dash'",
+            (f"loc:{self.remote_dir.as_posix()}",): "holds or lies inside destination 1 of job 'Work'",
+            (f"loc:{self.folder}/inner",): "holds or lies inside destination 1 of job 'Work'",
+            (f"loc:{(self.tmp / 'cryptbase').as_posix()}",): "holds files already",
+            (f'loc:{area}/a"b',): "the folder's name holds U+0022 (\")",
+        }
+        (self.tmp / "cryptbase" / "an earlier file").write_text("x", encoding="utf-8")
+        for args, words in refusals.items():
+            with self.subTest(args=args):
+                code, _, err = self.encrypt(*args)
+                self.assertEqual(code, EXIT_REFUSED)
+                self.assertIn(words, err)
+        same = self.answers("one", "one", "one", "one")
+        self.assertIn("the salt password must differ from the password",
+                      self.encrypt(f"loc:{area}", "--own-passwords", ask=same)[2])
+        self.assertIn("the two passwords typed differ",
+                      self.encrypt(f"loc:{area}", "--own-passwords", ask=self.answers("one", "two"))[2])
+        self.assertIn("the password holds U+0022 (\"), which the command that makes the remote again could not "
+                      "hand rclone whole",
+                      self.encrypt(f"loc:{area}", "--own-passwords", ask=self.answers('a"b', 'a"b', "c", "c"))[2])
+        self.assertIn("the salt password holds U+005C (\\)",
+                      self.encrypt(f"loc:{area}", "--own-passwords", ask=self.answers("a", "a", "c\\", "c\\"))[2])
+        self.assertEqual(self.configuration.read_bytes(), before)
+        code, out, err = self.encrypt(f"loc:{area}", "--own-passwords",
+                                      ask=self.answers("my own", "my own", "and salt", "and salt"))
+        self.assertEqual(code, EXIT_OK, out + err)
+        self.assertIn("  password        my own", out)
+        self.assertIn("  salt password   and salt", out)
+        self.assertIn("'password=my own' 'password2=and salt'", out)
+
+    @needs_windows
+    def test_the_configuration_is_left_alone_while_an_activity_names_a_remote(self):
+        """An engine that read the configuration holds it until it ends (the engine contract's
+        measurement), so neither change is made while a run, verification or repair names a
+        remote — admitted or waiting — nor while one has not yet said what it claims, or its
+        claim cannot be read."""
+        from mirrorhold.records.admission import Activity, Claim
+        from mirrorhold.remotes import encrypt as encrypting
+        from mirrorhold.endpoints.endpoint import RemoteEndpoint
+        self.configured()
+        before = self.configuration.read_bytes()
+        area = (self.tmp / "cloud").as_posix()
+        waiting = Activity("r1", "run", "j1", "Recipes", "", "2026-12-13T00:00:00Z", False, False,
+                           Claim(writes=(RemoteEndpoint("loc", "Elsewhere"),), remote=False))
+        starting = Activity("r4", "repair", "j4", "Photos", "", "2026-12-13T00:00:00Z", False, False, None)
+        unreadable = Activity("r2", "verification", "j2", "", "", "2026-12-13T00:00:00Z", True, False, None,
+                              readable=False)
+        for activity, words in ((waiting, "the run of 'Recipes' is in progress, and may reach a remote through the "
+                                          "rclone configuration"),
+                                (starting, "the repair of 'Photos' is in progress"),
+                                (unreadable, "an activity whose status cannot be read now is in progress")):
+            with self.subTest(activity=activity.run_id):
+                with mock.patch.object(encrypting, "activities_in_progress", return_value=[activity]):
+                    code, _, err = self.encrypt(f"loc:{area}", "--lock", "remembered",
+                                                ask=self.answers(CONFIG_PASS, CONFIG_PASS))
+                self.assertEqual(code, EXIT_REFUSED)
+                self.assertIn(words, err)
+                self.assertEqual(self.configuration.read_bytes(), before)
+                layout = runtime_layout(self.store_path)
+                self.assertFalse(layout.remote_password.exists())
+                self.assertEqual(list(layout.root.glob("*.trial")), [])
+                self.assertIs(ConfigStore(self.store_path).load().contents.preferences.remotes.unlock, Unlock.NONE)
+        self.encrypt_configuration()
+        self.assertEqual(self.cli("password", "set", password=CONFIG_PASS)[0], EXIT_OK)
+        locked = self.configuration.read_bytes()
+        with mock.patch.object(encrypting, "activities_in_progress", return_value=[waiting]):
+            code, _, err = self.encrypt(f"loc:{area}")
+        self.assertEqual(code, EXIT_REFUSED)
+        self.assertIn("the run of 'Recipes' is in progress", err)
+        self.assertEqual(self.configuration.read_bytes(), locked)
+        idle = Activity("r3", "run", "j3", "Photos", "", "2026-12-13T00:00:00Z", True, False,
+                        Claim(writes=(), remote=False))
+        with mock.patch.object(encrypting, "activities_in_progress", return_value=[idle]):
+            code, out, err = self.encrypt(f"loc:{area}")
+        self.assertEqual(code, EXIT_OK, out + err)
+
+    @needs_windows
+    def test_a_remote_made_and_then_refused_still_gives_back_its_passwords(self):
+        """Once the engine was asked to make the remote it may stand, so a refusal after that
+        prints the recovery details beside its reason."""
+        from mirrorhold.engine.remote import RemoteError, RemoteSession
+        self.configured()
+        self.encrypt_configuration()
+        self.assertEqual(self.cli("password", "set", password=CONFIG_PASS)[0], EXIT_OK)
+        area = (self.tmp / "cloud").as_posix()
+        failing = RemoteError("invented: the engine did not answer the check")
+        with mock.patch.object(RemoteSession, "encoded", side_effect=failing):
+            code, out, err = self.encrypt(f"loc:{area}")
+        self.assertEqual(code, EXIT_REFUSED)
+        self.assertIn("the remote loc-encrypted was made, but could not be checked: invented", err)
+        self.assertIn(f"  lies over       loc:{area}", out)
+        self.assertTrue(any(line.startswith("  password ") for line in out.splitlines()), out)
+        self.assertIn("remotes        loc, enc, dav, loc-encrypted", self.cli("remotes")[1])
+
+    @needs_windows
+    def test_locking_with_a_command_forgets_a_password_remembered_before(self):
+        """A configuration whose remembered password stands, but which was unlocked since by
+        hand, locked again with a command: the job file names the command, and the password
+        remembered before goes, as choosing another unlock makes it go."""
+        self.configured()
+        self.encrypt_configuration()
+        self.assertEqual(self.cli("password", "set", password=CONFIG_PASS)[0], EXIT_OK)
+        script = self.tmp / "pass word" / "unlock.py"
+        result = run_engine(ENGINE, ["config", "encryption", "remove"],
+                            configuration=Configuration(self.configuration, (sys.executable, str(script))),
+                            timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("type = local", self.configuration.read_text(encoding="utf-8"))
+        layout = runtime_layout(self.store_path)
+        self.assertTrue(layout.remote_password.exists())
+        code, out, err = self.encrypt(f"loc:{(self.tmp / 'cloud').as_posix()}", "--lock", "command",
+                                      "--lock-command", sys.executable, str(script))
+        self.assertEqual(code, EXIT_OK, out + err)
+        settings = ConfigStore(self.store_path).load().contents.preferences.remotes
+        self.assertEqual((settings.unlock, settings.unlock_command), (Unlock.COMMAND, (sys.executable, str(script))))
+        self.assertFalse(layout.remote_password.exists())
+
+    def test_a_configuration_named_but_not_there_is_refused_and_not_made(self):
+        self.configured()
+        self.configuration.unlink()
+        code, _, err = self.encrypt(f"loc:{(self.tmp / 'cloud').as_posix()}", "--lock", "remembered",
+                                    ask=self.answers(CONFIG_PASS, CONFIG_PASS))
+        self.assertEqual(code, EXIT_REFUSED)
+        self.assertIn(f"{self.configuration}: no such file; name the configuration you made with rclone", err)
+        self.assertFalse(self.configuration.exists())
+        self.assertEqual(self.asked, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,8 @@ Structure
                      it permanently before anything is copied) and,
                      for a folder taken over, the other job's marker it replaces.
     apply.py         apply_pair(): the only code that changes a destination — the
-                     engine's leftovers, renames, moves into the versions batch (a
+                     engine's leftovers, renames (a folder moved whole at the source
+                     moved whole), moves into the versions batch (a
                      confirmed first run's permanent deletions instead), each
                      changed file opened before the copy, the engine's copy of an
                      explicit list (files it finds identical only dated, files it
@@ -79,7 +80,9 @@ Design patterns
   for pause and cancel — every folder of a listing, every changed file's signature read
   and every changed file opened before the copy included, each publishing a count; the
   engine's copy is paused by suspending its process and stopped through its remote
-  control, a graceful stop ending the engine once no file is in flight.
+  control, a graceful stop ending the engine once no file is in flight. On a remote, where
+  several folders are listed and several renames and moves made at once, a pause or a
+  cancel takes hold once those begun have finished, each counted.
 - Done is what was processed: a changed file the engine found identical counts as done
   in the status, the record and what is left, and the time left is measured against
   what the engine was handed, at the pace measured so far.

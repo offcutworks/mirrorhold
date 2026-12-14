@@ -45,8 +45,12 @@ the engine for one operation on a drive: copying an explicit list (``copy --file
 through the engine's JSON log and controlled by suspending its process and through its
 remote control on the loopback address, with credentials made for that transfer, of which the
 engine is given only a hash in a file. A folder of a remote takes the same copy, without
-``--no-traverse``, its batch on that remote, and every other operation on it goes through one
-``RemoteSession``. Each process the adapter starts sits in a job object that ends it when the
+``--no-traverse`` and uploading ``rclone.PARALLEL_REQUESTS`` files at once, its batch on that
+remote, and every other operation on it goes through one ``RemoteSession``, which lists a tree
+that many folders at once. Both starts that change a remote pass ``rclone.NO_SERVICE_VERSIONS``,
+so OneDrive for Business and SharePoint keep no earlier version of a file the engine moves,
+uploads or sets the time of, and each counts the files whose versions the service kept
+(``rclone.VersionsKept``). Each process the adapter starts sits in a job object that ends it when the
 core process that started it ends.
 
 Design patterns

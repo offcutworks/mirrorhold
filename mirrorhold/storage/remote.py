@@ -14,10 +14,12 @@ of its own (an object store) lists a folder that is not there as empty, and make
 folders a file's path needs as the file arrives, so a move into a folder it does not show
 yet succeeds there as on a drive whose folders the move first made.
 
-The listing walks the remote folder by folder, so the pause, cancel and progress a listing
-of a drive has are kept, and a scope (a shared destination's part) and the job's
-exclusions prune what is never listed. Names the plan cannot tell apart — two in one folder
-differing by case alone, or one name held twice — are set apart in the listing
+The listing walks the remote folder by folder, several folders at once
+(``RemoteSession.walk``), so the pause, cancel and progress a listing of a drive has are kept,
+and a scope (a shared destination's part) and the job's exclusions prune what is never listed.
+A run's moves on a remote are made several at once too (``parallel_requests``, ``run.apply``).
+Names the plan cannot tell apart — two in one folder differing by case alone, or one name
+held twice — are set apart in the listing
 (``TreeListing.ambiguous``), and the run stops the pair rather than guess which is which; the
 leftovers of an engine stopped mid-copy reach the planning as the remote lists them.
 
@@ -34,7 +36,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from ..engine.rclone import Configuration, CryptCheck, EngineError, RemoteRoot
+from ..engine.rclone import PARALLEL_REQUESTS, Configuration, CryptCheck, EngineError, RemoteRoot, VersionsKept
 from ..engine.remote import (ASK_ONCE_MORE, RemoteEntry, RemoteError, RemoteFeatures, RemoteSession, RemoteUnanswered,
                              unreachable)
 from ..jobs.exclusions import EntryFilter
@@ -97,6 +99,14 @@ class RemoteStorage(DestinationStorage):
     def time_window_ns(self) -> int:
         return self.features.precision_ns
 
+    @property
+    def parallel_requests(self) -> int:
+        """Each request waits mostly on the service's latency, so several are kept in flight —
+        but one at a time on a service that may keep two entries of one name in a folder: two
+        moves at once could each make a folder their paths need, and leave two of its name,
+        which the next listing cannot tell apart."""
+        return 1 if self.features.duplicate_names else PARALLEL_REQUESTS
+
     def space(self) -> Optional[Tuple[int, int]]:
         """(free, total) where the service reports both; None where it reports either not, or
         cannot answer now — asked once more at once whatever the session's asking, since a
@@ -130,6 +140,13 @@ class RemoteStorage(DestinationStorage):
         is deleted: S3 reports one, for the uploads it never finished, and a bucket may keep
         older versions too, so this is said as a possibility, never as a fact."""
         return self.features.empties_trash
+
+    @property
+    def versions_kept(self) -> VersionsKept:
+        """Counted by the session for every remote it reaches, so a difference read over a
+        piece of work is that work's only while the session serves this destination alone, as
+        the session a run opens for each remote destination does."""
+        return self.session.versions_kept
 
     # --- reading ---------------------------------------------------------------------
 
@@ -171,29 +188,22 @@ class RemoteStorage(DestinationStorage):
         entry_filter = entry_filter or EntryFilter()
         listing = TreeListing(self.root, Side.DESTINATION)
         started = time.monotonic()
-        stack: List[str] = [""]
-        seen = 0
         spelled: Dict[str, str] = {}
-        while stack:
-            if progress is not None:
-                progress(seen)
-            relative = stack.pop()
+
+        def failed(relative: str, exc: RemoteError) -> None:
+            if not relative:
+                raise ListingError(f"{self.describe()} cannot be listed: {exc}") from None
+            listing.skipped.append(Skipped(relative, SkipReason.UNLISTABLE, str(exc)))
+
+        def visit(relative: str, found: Optional[Tuple[RemoteEntry, ...]]) -> List[str]:
             at_root = not relative
-            try:
-                found = self.session.list_folder(self.root, relative, kinds=(fingerprint,) if fingerprint else ())
-            except RemoteError as exc:
-                if at_root:
-                    raise ListingError(f"{self.describe()} cannot be listed: {exc}") from None
-                listing.skipped.append(Skipped(relative, SkipReason.UNLISTABLE, str(exc)))
-                continue
             if found is None:
                 if at_root:
                     listing.present = False
-                    listing.seconds = time.monotonic() - started
-                    return listing
-                listing.skipped.append(Skipped(relative, SkipReason.UNLISTABLE, "the folder is no longer there"))
-                continue
-            seen += len(found)
+                else:
+                    listing.skipped.append(Skipped(relative, SkipReason.UNLISTABLE, "the folder is no longer there"))
+                return []
+            below: List[str] = []
             for entry in found:
                 path = entry.path
                 name = path.rsplit("\\", 1)[-1]
@@ -211,14 +221,16 @@ class RemoteStorage(DestinationStorage):
                 spelled[path_key(path)] = path
                 if entry.is_dir:
                     listing.dirs[path_key(path)] = path
-                    stack.append(path)
+                    below.append(path)
                     continue
                 listing.files[path_key(path)] = Entry(path, entry.size, entry.mtime_ns)
                 kept = entry.hashes.get(fingerprint) if fingerprint else None
                 if kept:
                     listing.fingerprints[path_key(path)] = kept.lower()
-        if progress is not None:
-            progress(seen)
+            return below
+
+        self.session.walk(self.root, "", visit=visit, failed=failed, kinds=(fingerprint,) if fingerprint else (),
+                          progress=progress)
         listing.seconds = time.monotonic() - started
         return listing
 
@@ -310,17 +322,34 @@ class RemoteStorage(DestinationStorage):
         with _reasons():
             self.session.make_folder(self.root, relative)
 
-    def move(self, old: str, new: str, *, parents: bool = True) -> None:
+    def move(self, old: str, new: str, *, parents: bool = True, folder: Optional[bool] = None) -> None:
         """A remote makes the folders a file's new path needs as it moves it, so ``parents``
-        changes nothing here."""
+        changes nothing here. What is at ``old`` is asked first unless ``folder`` says it —
+        a request to the service saved for each file a run already knows is one; a move then
+        refused is asked about after, so nothing there is FileNotFoundError as when asked."""
         with _reasons():
-            found = self.session.stat(self.root, old)
-            if found is None:
-                raise _absent(self.describe(old))
-            if found.is_dir:
-                self.session.move_folder(self.root, old, new)
-            else:
-                self.session.move_file(self.root, old, new)
+            if folder is None:
+                found = self.session.stat(self.root, old)
+                if found is None:
+                    raise _absent(self.describe(old))
+                folder = found.is_dir
+            try:
+                if folder:
+                    self.session.move_folder(self.root, old, new)
+                else:
+                    self.session.move_file(self.root, old, new)
+            except RemoteUnanswered:
+                raise
+            except RemoteError:
+                if self.session.stat(self.root, old) is None:
+                    raise _absent(self.describe(old)) from None
+                raise
+
+    @property
+    def moves_folders_whole(self) -> bool:
+        """A service that moves a folder in one operation of its own (the engine's ``DirMove``);
+        elsewhere the engine moves it file by file, which may outlast a request's time."""
+        return self.features.moves_folders
 
     def remove_file(self, relative: str) -> None:
         with _reasons():

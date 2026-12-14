@@ -33,6 +33,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import urllib.error
@@ -1399,7 +1400,8 @@ class RemoteFilesTest(RemoteTest):
     def test_a_listing_gives_sizes_times_and_the_fingerprints_the_service_keeps(self):
         """MEASURED: a listing, folder by folder, gives every entry's path below the folder
         listed, a file's size and its time to the service's precision, and on S3 the MD5 of
-        its content; the listing's progress is told after each folder. A folder that is not
+        its content; the listing's progress is told before each folder is asked for, and at
+        the end. A folder that is not
         there lists as None, but on S3, which has no folders of its own, as empty."""
         stamps = {"a\\one.txt": 1_600_000_000_123_456_700, "a\\b\\two.bin": 1_600_000_100_987_654_300,
                   "three.txt": 1_600_000_200_000_000_000}
@@ -1630,6 +1632,31 @@ class UnansweredRequestTest(RemoteTest):
         self.assertIn(f"operations/stat ({self.root.fs}, a.txt) is not asked again: the work it serves is being "
                       "cancelled", self.notes[1])
         self.assertIn("every later request of this session is asked once more at once", self.notes[2])
+
+    def test_a_request_waiting_to_be_asked_again_ends_once_another_settles_the_session(self):
+        """Requests made at once: once one leaves the remote not answering, settling the
+        session, another still waiting to be asked again is not asked again."""
+        outcome = []
+
+        def ask():
+            try:
+                self.session.stat(self.root, "a.txt")
+                outcome.append("answered")
+            except RemoteUnanswered:
+                outcome.append("unanswered")
+
+        with self.silent("operations/stat", 1) as call, self.noted(), self.asking(30.0):
+            worker = threading.Thread(target=ask)
+            worker.start()
+            self.assertTrue(wait_for(lambda: any("asked again in 30 s" in n for n in self.notes), 10.0), self.notes)
+            started = time.monotonic()
+            self.session._settle(True, self.session._asking)
+            worker.join(10.0)
+        self.assertEqual(outcome, ["unanswered"])
+        self.assertLess(time.monotonic() - started, 5.0, "the 30 s wait was ended")
+        self.assertEqual([c.args[0] for c in call.call_args_list].count("operations/stat"), 1)
+        self.assertIn("is not asked again: another request found the remote not answering", self.notes[-1])
+        self.assertEqual(sum("every later request of this session" in n for n in self.notes), 1, self.notes)
 
     def test_a_request_unanswered_once_a_cancel_is_wanted_is_not_asked_again(self):
         with self.silent("operations/stat", 1) as call, self.noted(), self.asking(30.0, give_up=lambda: True):
@@ -1862,6 +1889,50 @@ class RemoteConfigurationTest(TempDirTest):
                 urllib.request.Request(session._control.url("rc/noopauth"), data=b"{}"), timeout=10).close())
             self.assertIn(answer, (401, 403), broken)
         self.assertFalse(session._control.password_file.exists())
+
+    def test_a_remote_made_through_a_session_leaves_the_file_locked_and_logs_nothing_given(self):
+        """MEASURED: ``config/create``, told the passwords are plain, writes an encrypted
+        remote into a locked configuration — the file locked again, no password or setting
+        of it in clear — which is listed at once and writes a name of up to 15 bytes in 9
+        characters of base32768, one of 16 in 18; the engine logs nothing of what it was
+        given."""
+        (self.tmp / "under").mkdir()
+        given = {"remote": f"loc:{(self.tmp / 'under').as_posix()}", "password": "invented-made-pass",
+                 "password2": "invented-made-salt", "filename_encryption": "standard",
+                 "directory_name_encryption": "true", "filename_encoding": "base32768"}
+        with RemoteSession(open_engine(), Configuration(self.path, self.unlock)) as session:
+            session.make_remote("made", "crypt", given)
+            self.assertIn("made", session.remote_names())
+            self.assertEqual([len(n) for n in session.encoded(RemoteRoot("made", ""), ["mirrorhold", "x" * 16])],
+                             [9, 18])
+            said = " | ".join(line for _, line in session._said)
+        text = self.path.read_bytes()
+        self.assertTrue(text.startswith(b"# Encrypted rclone configuration File"), text[:60])
+        for secret in ("invented-made-pass", "invented-made-salt", "base32768"):
+            self.assertNotIn(secret.encode(), text)
+            self.assertNotIn(secret, said)
+
+    def test_an_engine_that_read_the_configuration_unlocked_writes_it_back_unlocked(self):
+        """MEASURED: an engine that opened a configuration before it was locked holds it as it
+        read it; when it writes the file again — as it does on renewing a service's sign-in —
+        it cannot read the locked file, says so, and writes its own copy: unlocked, and
+        without the remote added since. Why a change to the configuration is refused while any
+        activity in progress names a remote."""
+        plain = self.tmp / "plain.conf"
+        plain.write_text("[loc]\ntype = local\n", encoding="utf-8")
+        with RemoteSession(open_engine(), Configuration(plain)) as stale:
+            result = run_engine(ENGINE, ["config", "encryption", "set"],
+                                configuration=Configuration(plain, self.unlock), timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with RemoteSession(open_engine(), Configuration(plain, self.unlock)) as fresh:
+                fresh.make_remote("fresh", "alias", {"remote": "loc:"})
+            self.assertTrue(plain.read_bytes().startswith(b"# Encrypted"))
+            stale.make_remote("late", "alias", {"remote": "loc:"})
+            said = " | ".join(line for _, line in stale._said)
+        text = plain.read_text(encoding="utf-8")
+        self.assertIn("[late]", text)
+        self.assertNotIn("[fresh]", text)
+        self.assertIn("Failed to read config file - using previous config", said)
 
 
 class RemoteStorageTest(RemoteTest):

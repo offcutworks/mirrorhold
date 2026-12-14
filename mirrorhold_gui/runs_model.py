@@ -218,6 +218,8 @@ def _phase_words(status: dict) -> str:
     if phase == Phase.CHECKING.value:
         words = "checking changed files can be read"
         return words + (f"   {count(int(status.get('examined') or 0))} of {count(total)}" if total else "")
+    if phase in (Phase.RENAMING.value, Phase.MOVING.value) and total:
+        return f"{phase}   {count(int(status.get('examined') or 0))} of {files(total)}"
     moving_back = _moving_back(status)
     if moving_back:
         return moving_back

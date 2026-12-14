@@ -360,6 +360,67 @@ class PlanTest(unittest.TestCase):
         self.assertEqual((len(plan.new), len(plan.deleted)), (1, 1))
 
 
+class FolderRenameTest(unittest.TestCase):
+    """A folder renamed or moved whole at the source moves whole; its files' renames stay in
+    the plan for the count and for a destination that cannot move it."""
+
+    def test_a_folder_moved_whole_is_one_move_beside_its_files_renames(self):
+        plan = build_plan(src(("repo\\new\\a.txt", 1, T0), ("repo\\new\\sub\\b.txt", 2, T0), ("other.txt", 3, T0),
+                              dirs=["repo\\new\\empty"]),
+                          dst(("repo\\old\\a.txt", 1, T0), ("repo\\old\\sub\\b.txt", 2, T0), ("other.txt", 3, T0),
+                              dirs=["repo\\old\\empty"]))
+        (folder,) = plan.folder_renames
+        self.assertEqual((folder.old, folder.new), ("repo\\old", "repo\\new"))
+        self.assertEqual(sorted((r.old, r.new) for r in folder.renames),
+                         [("repo\\old\\a.txt", "repo\\new\\a.txt"), ("repo\\old\\sub\\b.txt", "repo\\new\\sub\\b.txt")])
+        self.assertEqual(len(plan.renames), 2, "the files' renames stay, for the count and the fallback")
+        self.assertEqual(plan.deleted_dirs, (), "the folder moves; it is not removed")
+        self.assertEqual((plan.new, plan.deleted), ((), ()))
+
+    def test_the_topmost_folder_moves_and_a_new_place_deeper_down_is_its_own(self):
+        plan = build_plan(src(("b\\x\\1.txt", 1, T0), ("b\\x\\y\\2.txt", 2, T0), ("deep\\into\\z\\3.txt", 3, T0)),
+                          dst(("a\\x\\1.txt", 1, T0), ("a\\x\\y\\2.txt", 2, T0), ("z\\3.txt", 3, T0)))
+        self.assertEqual([(f.old, f.new) for f in plan.folder_renames], [("a", "b"), ("z", "deep\\into\\z")])
+
+    def test_a_folder_not_moved_whole_is_renamed_file_by_file(self):
+        cases = {
+            "a file of it deleted": (src(("new\\a.txt", 1, T0)), dst(("old\\a.txt", 1, T0), ("old\\gone.txt", 9, T0))),
+            "its files split between two places": (src(("one\\a.txt", 1, T0), ("two\\b.txt", 2, T0)),
+                                                   dst(("old\\a.txt", 1, T0), ("old\\b.txt", 2, T0))),
+            "a file placed otherwise below the new folder": (src(("new\\deeper\\a.txt", 1, T0), ("new\\b.txt", 2, T0)),
+                                                             dst(("old\\a.txt", 1, T0), ("old\\b.txt", 2, T0))),
+            "the new folder already on the destination": (src(("new\\a.txt", 1, T0), ("new\\k.txt", 5, T0)),
+                                                          dst(("old\\a.txt", 1, T0), ("new\\k.txt", 5, T0))),
+            "a folder of it with no place there": (src(("new\\a.txt", 1, T0)),
+                                                   dst(("old\\a.txt", 1, T0), dirs=["old\\lost"])),
+            "a renamed file moved to the top": (src(("a.txt", 1, T0)), dst(("old\\a.txt", 1, T0))),
+        }
+        for name, (source, destination) in cases.items():
+            with self.subTest(name):
+                plan = build_plan(source, destination)
+                self.assertEqual(plan.folder_renames, ())
+                self.assertTrue(plan.renames)
+
+    def test_the_folders_a_move_brings_are_its_own_and_not_those_new_at_the_source(self):
+        plan = build_plan(src(("new\\a.txt", 1, T0), ("new\\sub\\b.txt", 2, T0), dirs=["new\\added"]),
+                          dst(("old\\a.txt", 1, T0), ("old\\sub\\b.txt", 2, T0)))
+        (folder,) = plan.folder_renames
+        self.assertEqual(folder.arriving, ("new", "new\\sub"))
+        self.assertIn("new\\added", plan.dirs_to_create)
+
+    def test_a_folder_holding_an_entry_its_listing_passed_over_is_renamed_file_by_file(self):
+        plan = build_plan(src(("new\\a.txt", 1, T0)),
+                          dst(("old\\a.txt", 1, T0), skipped=[("old\\locked.db", SkipReason.UNREADABLE)]))
+        self.assertEqual(plan.folder_renames, ())
+        self.assertEqual([(r.old, r.new) for r in plan.renames], [("old\\a.txt", "new\\a.txt")])
+
+    def test_two_folders_bound_for_one_place_move_neither_twice(self):
+        plan = build_plan(src(("new\\a.txt", 1, T0), ("new\\b.txt", 2, T0)),
+                          dst(("one\\a.txt", 1, T0), ("two\\b.txt", 2, T0)))
+        self.assertEqual([(f.old, f.new) for f in plan.folder_renames], [("one", "new")])
+        self.assertEqual(plan.deleted_dirs, ("two",))
+
+
 # --- signatures ----------------------------------------------------------------------
 
 class SignatureTest(TempDirTest):

@@ -4,10 +4,14 @@ Order, each step a safe point for pause and cancel:
 
 1. **The engine's leftovers** (``plan.temporaries``) are removed — the engine's own
    unfinished copies, and only on a destination the tool already owned before this run.
-2. **Renames** — folders whose name differs in case, then files (moved or renamed at the
-   source, or differing in case alone) — are made on the destination, so nothing renamed
-   is copied again. A rename whose new name is taken, or whose file is gone, is skipped
-   and reported; nothing is overwritten.
+2. **Renames** — folders whose name differs in case, then folders renamed or moved whole at
+   the source (``plan.folder_renames``), each moved in one operation where the destination
+   moves folders so, then the other files (moved or renamed at the source, or differing in
+   case alone) — are made on the destination, so nothing renamed is copied again. A rename
+   whose new name is taken, or whose file is gone, is skipped and reported; nothing is
+   overwritten. A folder that cannot be moved whole is renamed file by file, and the folders
+   that arrived with one moved whole are not asked about in step 5. Phase *renaming* counts
+   the renames made or passed over, *moving into versions* the files moved.
 3. **Removals** — destination-only folders whole, then destination-only files — move
    into this run's versions batch, keeping their hierarchy. A destination-only folder
    that holds no file at all (no file, no link, nothing hidden), as a reorganisation
@@ -41,6 +45,15 @@ interruption anywhere leaves every file under its final name complete, and the n
 run's plan converges with no repair step. Paths a run cannot carry under their own name
 never reach any step: the plan leaves them out (``PairPlan.left_out``).
 
+Where the destination keeps several operations in flight (``parallel_requests``: a remote,
+each of whose requests waits mostly on the service's latency, unless it may keep two entries
+of one name in a folder), the renames that share no path with another and the files moving
+into versions on their own are made that many at once; a chain of renames, the folders and
+everything on a drive go one at a time. A pause holds them and a cancel ends them between
+two, the ones begun finishing and counted. A file's rename asks whether its new name is
+taken and moves it, and a file moving into versions is only moved: two requests and one on
+a remote, the kind of what moves being known from the listing.
+
 Every step reaches the destination through the storage seam (``storage``): each rename, move,
 removal and folder it asks for is the destination kind's to perform, and the engine is handed
 the destination and the batch where that kind locates them. A folder of this computer given
@@ -48,6 +61,12 @@ as a path is a drive's. A remote that stops answering partway (``StorageError`` 
 that does not handle the item alone) ends the steps there: what was done stays counted and
 ``ApplyResult.destination_failure`` says why, and the next run converges, as after an
 interruption. On a drive the same steps fail item by item, as they always have.
+
+On a remote the engine removes the earlier versions a service keeps of each file it moves or
+gives a time — OneDrive for Business and SharePoint keep two for every file moved
+(``engine.rclone.NO_SERVICE_VERSIONS``). Where the service keeps them all the same, the move or
+the time stands, and one of the pair's errors says how many files and why
+(``ApplyResult.versions_kept``).
 
 A graceful cancel while the engine works starts no new file; once no file is in flight
 the engine is ended (``Transfer.end_stop``), since its comparisons would otherwise run on
@@ -66,22 +85,27 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
 
 from ..endpoints.marker import MANAGEMENT_DIR
-from ..engine.rclone import Engine, EngineError, StopKind, Transfer, TransferStats, source_file_unreadable
+from ..engine.rclone import (Engine, EngineError, StopKind, Transfer, TransferStats, VersionsKept,
+                             source_file_unreadable)
 from ..planning.listing import parent_keys, path_key
-from ..planning.plan import PairPlan
+from ..planning.plan import FolderRename, PairPlan, Rename
 from ..records.admission import stay_paused
 from ..records.status import CancelMode, LiveStatus, Phase
-from ..storage.destination import StorageError
+from ..storage.destination import StorageError, StorageUnanswered
 from ..storage.drive import destination_storage
 from ..wording import counted
 from .control import RunControl, StatusPump
 from .gate import GateDecision
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 
 VERSIONS_DIR = "versions"
 RENAME_PASSES = 3
@@ -123,11 +147,12 @@ class VersionsBatch:
         """``relative``'s place in the batch, relative to the destination."""
         return f"{self.folder}\\{relative}"
 
-    def move_in(self, relative: str) -> None:
-        self.storage.move(relative, self.inside(relative))
+    def move_in(self, relative: str, *, folder: Optional[bool] = None) -> None:
+        """``folder``: what is at ``relative``, where the caller knows it (``storage.move``)."""
+        self.storage.move(relative, self.inside(relative), folder=folder)
 
-    def move_back(self, relative: str) -> None:
-        self.storage.move(self.inside(relative), relative, parents=False)
+    def move_back(self, relative: str, *, folder: Optional[bool] = None) -> None:
+        self.storage.move(self.inside(relative), relative, parents=False, folder=folder)
 
     def holds(self, relative: str) -> bool:
         """Whether anything is at ``relative``'s place in the batch."""
@@ -158,6 +183,7 @@ class ApplyResult:
     versions_batch: Optional[str] = None
     removals_done: int = 0        # files moved into versions, by the core or the engine, or deleted permanently
     deleted_permanently: int = 0  # files a confirmed first run deleted instead of moving them into versions
+    versions_kept: VersionsKept = VersionsKept()   # files changed whose earlier versions the service kept
 
 
 class _Cancelled(Exception):
@@ -186,11 +212,13 @@ def apply_pair(plan: PairPlan, decision: GateDecision, *, source_root: Path, des
             result.cancelled = cancel
             raise _Cancelled
 
+    moved_whole: Set[str] = set()
+    versions_before = destination.versions_kept
     try:
         destination.make_folder()
         _remove_temporaries(plan, destination, result, status, step)
         if decision.applies_removals:
-            _rename(plan, destination, result, status, step)
+            moved_whole = _rename(plan, destination, result, status, step)
             if delete_removals:
                 _delete(plan, destination, result, status, step)
             else:
@@ -200,8 +228,11 @@ def apply_pair(plan: PairPlan, decision: GateDecision, *, source_root: Path, des
         if result.cancelled is None:
             made = {parent for key in placed for parent in parent_keys(key)}
             for relative in plan.dirs_to_create:
-                if path_key(relative) in made:
+                key = path_key(relative)
+                if key in made:
                     continue                  # a file the engine placed lies in it
+                if key in moved_whole:
+                    continue                  # it arrived with a folder moved whole
                 if not destination.is_folder(relative):
                     try:
                         destination.make_folder(relative)
@@ -212,6 +243,13 @@ def apply_pair(plan: PairPlan, decision: GateDecision, *, source_root: Path, des
         pass
     except StorageError as exc:
         result.destination_failure = exc.strerror
+    moves = destination.versions_kept.since(versions_before)
+    if moves.files:
+        result.versions_kept = VersionsKept(result.versions_kept.files + moves.files, moves.reason)
+    if result.versions_kept.files:
+        result.errors.append(f"the service would not remove the earlier versions it keeps of "
+                             f"{counted(result.versions_kept.files, 'file')} the run moved or gave a time, which "
+                             f"stay counted against its storage: {result.versions_kept.reason}")
     try:
         kept = batch.exists
     except StorageError:
@@ -235,52 +273,188 @@ def _remove_temporaries(plan, destination, result, status, step) -> None:
         status.done["temporaries_removed"] = result.temporaries_removed
 
 
-def _rename(plan, destination, result, status, step) -> None:
+_END = object()
+
+
+def _each(items: Iterable[_T], work: Callable[[_T], _R], step: Callable[[], None],
+          workers: int) -> Iterator[Tuple[_T, _R]]:
+    """``work`` done for each of ``items``, ``workers`` at once — one at a time and in order
+    where it is one — each item given back with what ``work`` returned, in the calling thread,
+    as it ends. ``step`` is taken before each item is begun, so a pause holds the items — those
+    begun meanwhile finish — and a cancel ends them. Whatever ``step`` or ``work`` raises is
+    raised once the items begun have ended, each of those that ended well given back first, so
+    what was done is counted."""
+    if workers <= 1:
+        for item in items:
+            step()
+            yield item, work(item)
+        return
+    queue = iter(items)
+    running: Dict[Future, _T] = {}
+    failure: Optional[BaseException] = None
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="apply") as pool:
+        while True:
+            while failure is None and len(running) < workers:
+                item = next(queue, _END)
+                if item is _END:
+                    break
+                try:
+                    step()
+                except Exception as exc:
+                    failure = exc
+                    break
+                running[pool.submit(work, item)] = item
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                item = running.pop(future)
+                try:
+                    outcome = future.result()
+                except Exception as exc:
+                    failure = failure or exc
+                    continue
+                yield item, outcome
+    if failure is not None:
+        raise failure
+
+
+def _independent(renames: Sequence[Rename]) -> Tuple[List[Rename], List[Rename]]:
+    """The renames no other one names a path of — made at once — and the rest, each sharing
+    a path with another, made one at a time in the plan's order, as a chain of renames needs."""
+    names = Counter(key for rename in renames for key in {path_key(rename.old), path_key(rename.new)})
+    free: List[Rename] = []
+    chained: List[Rename] = []
+    for rename in renames:
+        alone = names[path_key(rename.old)] == 1 and names[path_key(rename.new)] == 1
+        (free if alone else chained).append(rename)
+    return free, chained
+
+
+def _rename(plan, destination, result, status, step) -> Set[str]:
+    """Folders differing in case alone one at a time — one may lie in another — then the
+    folders renamed or moved whole at the source, one move each, then the other files'
+    renames, those sharing no path with another several at once; the count of renames made
+    or passed over is published as it goes. A folder that could not be moved whole is
+    removed once its files' renames have emptied it. Returns the keys of the folders a whole
+    move brought to their places."""
     status.phase = Phase.RENAMING
+    status.examined, status.to_examine = 0, len(plan.renames)
+    try:
+        return _renamed(plan, destination, result, status, step)
+    finally:
+        status.examined, status.to_examine = 0, 0
+
+
+def _renamed(plan, destination, result, status, step) -> Set[str]:
     for old, new in plan.dir_case_renames:
         step()
         try:
-            destination.move(old, new, parents=False)
+            destination.move(old, new, parents=False, folder=True)
         except OSError as exc:
             result.skipped.append((new, f"folder could not be renamed: {exc.strerror or exc}"))
-    pending = list(plan.renames)
+    moved_whole, covered, left = _move_folders(plan, destination, result, status, step)
+
+    def attempt(rename: Rename):
+        """None once renamed; else why not: a reason it is skipped for, or the move's OSError.
+        Two requests on a remote: whether the new name is taken, and the move, which says
+        when the file is gone."""
+        if not rename.case_only and destination.exists(rename.new):
+            return "a file already holds the new name; nothing was overwritten"
+        try:
+            destination.move(rename.old, rename.new, folder=False)
+        except FileNotFoundError:
+            return "the file to rename is no longer on the destination"
+        except OSError as exc:
+            return exc
+        return None
+
+    pending = [r for r in plan.renames if path_key(r.old) not in covered]
     failures = []
     for _ in range(RENAME_PASSES):
         waiting = []
-        for rename in pending:
-            step()
-            if not destination.exists(rename.old):
-                result.skipped.append((rename.new, "the file to rename is no longer on the destination"))
-                continue
-            if not rename.case_only and destination.exists(rename.new):
-                result.skipped.append((rename.new, "a file already holds the new name; nothing was overwritten"))
-                continue
-            try:
-                destination.move(rename.old, rename.new)
-            except OSError as exc:
-                waiting.append((rename, exc))
-                continue
-            result.renamed += 1
-            status.done["renamed"] = result.renamed
+        free, chained = _independent(pending)
+        for workers, renames in ((destination.parallel_requests, free), (1, chained)):
+            for rename, outcome in _each(renames, attempt, step, workers):
+                if isinstance(outcome, str):
+                    result.skipped.append((rename.new, outcome))
+                    status.examined += 1
+                elif outcome is not None:
+                    waiting.append((rename, outcome))
+                else:
+                    result.renamed += 1
+                    status.done["renamed"] = result.renamed
+                    status.examined += 1
         progress = len(waiting) < len(pending)
         pending, failures = [r for r, _ in waiting], waiting
         if not pending or not progress:
             break
     for rename, exc in failures:
         result.skipped.append((rename.new, f"could not be renamed: {exc.strerror or exc}"))
+    for folder in left:
+        step()
+        try:
+            destination.remove_empty_tree(folder.old)
+        except FileNotFoundError:
+            pass
+    return moved_whole
+
+
+def _move_folders(plan, destination, result, status, step) -> Tuple[Set[str], Set[str], List[FolderRename]]:
+    """Each folder renamed or moved whole at the source (``plan.folder_renames``) moved whole
+    in one operation, where the destination moves folders so; its files' renames are then
+    done. One whose new place is taken, or that the destination refuses to move, is left to
+    its files' renames; a folder gone is left to them too, which say so file by file. Returns
+    the keys of the folders a move brought to their places, those of the files renamed with
+    them, and the folders left to their files' renames."""
+    moved_whole: Set[str] = set()
+    covered: Set[str] = set()
+    if not destination.moves_folders_whole:
+        return moved_whole, covered, list(plan.folder_renames)
+    left: List[FolderRename] = []
+    for folder in plan.folder_renames:
+        step()
+        if destination.exists(folder.new):
+            left.append(folder)
+            continue
+        try:
+            destination.move(folder.old, folder.new, folder=True)
+        except StorageUnanswered:
+            raise
+        except OSError:
+            left.append(folder)
+            continue
+        moved_whole.update(path_key(f) for f in folder.arriving)
+        covered.update(path_key(r.old) for r in folder.renames)
+        result.renamed += len(folder.renames)
+        status.done["renamed"] = result.renamed
+        status.examined += len(folder.renames)
+    return moved_whole, covered, left
 
 
 def _remove(plan, destination, batch, result, status, step) -> None:
+    """The destination-only folders one at a time — a remote lists each with requests at once
+    of its own — then the files outside them, several at once on a remote; the count of files
+    moved or passed over is published as it goes."""
     status.phase = Phase.MOVING
+    status.examined, status.to_examine = 0, len(plan.deleted)
+    try:
+        _removed(plan, destination, batch, result, status, step)
+    finally:
+        status.examined, status.to_examine = 0, 0
+
+
+def _removed(plan, destination, batch, result, status, step) -> None:
     counts = _files_under(plan)
     moved: Set[str] = set()
     for folder in plan.deleted_dirs:
         step()
+        status.examined += counts.get(folder, 0)
         if destination.remove_empty_tree(folder):
             moved.add(path_key(folder))
             continue
         try:
-            batch.move_in(folder)
+            batch.move_in(folder, folder=True)
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -290,16 +464,23 @@ def _remove(plan, destination, batch, result, status, step) -> None:
         result.moved_to_versions += counts.get(folder, 0)
         result.removals_done += counts.get(folder, 0)
         status.done["moved_to_versions"] = result.moved_to_versions
-    for entry in plan.deleted:
-        if any(p in moved for p in parent_keys(entry.key)):
-            continue
-        step()
+
+    def move_in(entry) -> Optional[OSError]:
+        """None once moved; the OSError it failed with otherwise, a file gone meanwhile's
+        ``FileNotFoundError`` among them. One request on a remote: the move."""
         try:
-            batch.move_in(entry.path)
-        except FileNotFoundError:
-            continue
+            batch.move_in(entry.path, folder=False)
         except OSError as exc:
-            result.errors.append(f"{entry.path}: could not be moved into versions: {exc.strerror or exc}")
+            return exc
+        return None
+
+    alone = [e for e in plan.deleted if not any(p in moved for p in parent_keys(e.key))]
+    for entry, failure in _each(alone, move_in, step, destination.parallel_requests):
+        status.examined += 1
+        if isinstance(failure, FileNotFoundError):
+            continue
+        if failure is not None:
+            result.errors.append(f"{entry.path}: could not be moved into versions: {failure.strerror or failure}")
             continue
         result.moved_to_versions += 1
         result.removals_done += 1
@@ -401,6 +582,9 @@ def _copy(plan, decision, source_root, destination, batch, engine, control, pump
     result.moved_to_versions += len(report.moved_to_backup)
     result.removals_done += len(report.moved_to_backup)
     result.errors.extend(report.errors)
+    if report.versions_kept.files:
+        result.versions_kept = VersionsKept(result.versions_kept.files + report.versions_kept.files,
+                                            report.versions_kept.reason)
     copied = {path_key(p) for p in report.copied}
     identical = {path_key(p) for p in report.identical}
     for path, message in report.failed.items():
@@ -448,7 +632,7 @@ def _move_back(changed, done: Set[str], moved: Sequence[str], destination, batch
             if destination.exists(relative):
                 continue
             try:
-                batch.move_back(relative)
+                batch.move_back(relative, folder=False)
             except OSError as exc:
                 if isinstance(exc, FileNotFoundError) and not batch.holds(relative):
                     continue                  # nothing of it in the batch to move back

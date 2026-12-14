@@ -22,6 +22,14 @@ still have to write there counted as used, under the admission lock — applies 
 gate allows, and writes the pair's record. Pairs are independent: an absent, stopped or
 failed pair does not stop the next one; a cancel does.
 
+A drive that goes away while the run works on a pair — the source's, or a drive
+destination's, as an unplugged disk does — ends the pair absent and waiting where the run had
+not begun writing the backup there, interrupted where it had (``DRIVE_WENT_AWAY``), never
+failed, stopped or completed: the stop a missing drive can cause (``_DRIVE_CAUSED``), the
+engine's failure, the failed moves and skipped files, or the unforeseen error, is weighed
+against a new scan and against the path an error names (``_Run._went_away``), and what it
+replaces goes to the diagnostic log.
+
 **One destination at a time** (the maintainer's decision of 2026-11-10). The run is first
 admitted on the first destination asked for, by number, that nothing holds back, and lists
 the source under that turn. Each destination done, it gives up everything and asks again
@@ -176,8 +184,8 @@ from ..remotes.reach import Reached, reach
 from ..records import diagnostics
 from ..records.admission import ADMISSION_INTERVAL, PUBLISH_PATIENCE, Claim, activity_claim, admit, worked_on
 from ..records.lock import holding
-from ..records.record import (DONE_KEYS, LEFT_KEYS, MARKER_MISMATCH, PLANNED_KEYS, SHARED_RECORD_LOST, Outcome,
-                              RunRecord, SourceRead,
+from ..records.record import (DONE_KEYS, DRIVE_WENT_AWAY, FIRST_RUN_REASON, LEFT_KEYS, MARKER_MISMATCH,
+                              PLANNED_KEYS, SHARED_RECORD_LOST, Outcome, RunRecord, SourceRead,
                               capped, last_counted, read_records, throughputs, unbacked_streaks, utc_now,
                               write_record)
 from ..records.status import (KIND_RUN, CancelMode, LiveStatus, Phase, StatusBoard, engine_list_path,
@@ -571,6 +579,37 @@ def _fail_unworked(pair: "PairAssessment", failure: StorageError) -> "PairAssess
     pair.outcome, pair.reasons = Outcome.FAILED, (REMOTE_FAILED,)
     pair.detail = f"the remote stopped answering before any of the plan was applied: {failure.strerror}{_NEXT_RUN}"
     return pair
+
+
+_MISSING_ERRORS = frozenset({2, 3, 15, 21, 55, 433, 1167})
+"""Windows' errors for a path or device that is not there: file and path not found, no such
+drive, device not ready, network device gone, no such device, device not connected. Any other
+error about a drive's root — access denied, the disk full — comes from a drive still there."""
+
+_DRIVE_CAUSED = frozenset({"source-unlistable", "source-missing", "destination-unlistable", "marker-unreadable",
+                           SHARED_RECORD_UNREADABLE, FIRST_RUN_REASON})
+"""The stops and holds a drive gone during the assessment can cause: its folder unlistable or
+missing, a management file unreadable, an empty listing held as a first run. A refusal, a
+marker naming another job or a remote's failure says the same with the drive back."""
+
+
+def _folded(path: str) -> str:
+    """A path as a drive's root is compared: no extended-length prefix before a drive
+    letter, one trailing separator, case folded."""
+    if path.startswith("\\\\?\\") and path[5:6] == ":":
+        path = path[4:]
+    return path.rstrip("\\").casefold() + "\\"
+
+
+def _failed_path(failure: Optional[BaseException]) -> str:
+    """The path an error saying it is not there names, folded (``_folded``); "" for any other
+    failure."""
+    if not isinstance(failure, OSError):
+        return ""
+    if not (isinstance(failure, FileNotFoundError) or getattr(failure, "winerror", None) in _MISSING_ERRORS):
+        return ""
+    name = failure.filename
+    return _folded(name) if isinstance(name, str) and name else ""
 
 
 def _ambiguous(listing: TreeListing) -> str:
@@ -1107,6 +1146,8 @@ class _Run:
         self.notes: List[str] = []              # told once, in the first record this run writes
         self.engine: Optional[Engine] = None
         self.volume_source: Optional[VolumeSource] = None
+        self.volumes: Tuple[VolumeInfo, ...] = ()        # as the run was first admitted
+        self.wrote = False                      # whether the pair worked on has begun writing its backup there
         self.preferences: Optional[Preferences] = None   # the job file's, as the run's latest attempt at its turn read them
         self.remotes: Optional[Reached] = None  # the session of the remote destination the run works on, while it does
         self.not_begun = "cancelled before it started"   # what the records say of a run that ends waiting
@@ -1156,6 +1197,41 @@ class _Run:
     def record_rest(self, indexes: Sequence[int], outcome: Outcome, reasons, detail: str) -> None:
         for index in indexes:
             self.record(index, outcome, reasons=reasons, detail=detail)
+
+    def _went_away(self, index: int, failure: Optional[BaseException] = None) -> str:
+        """Which of the pair's drives went away while the run worked on it, as a record names
+        it — "the destination's drive J:\\" — or "" when neither did; a remote destination is
+        no drive, nor is one absent as the run was first admitted. A drive went away when a
+        new scan finds it absent, or when ``failure`` is an error Windows gave about the
+        drive's root itself, which it gives only while the drive is gone: one back by the
+        time of the scan still went away. A scan that fails tells nothing."""
+        destination = self.job.destinations[index - 1]
+        drives = [("the source's drive", self.job.source.endpoint)]
+        if destination.remote is None:
+            drives.append(("the destination's drive", destination.endpoint))
+        try:
+            now: Optional[Sequence[VolumeInfo]] = self.volume_source.scan().volumes
+        except Exception:
+            now = None
+        failed = _failed_path(failure)
+        for words, endpoint in drives:
+            volume = resolve(endpoint, self.volumes).volume
+            if volume is None:
+                continue
+            roots = tuple(r for r in (*volume.mount_points, volume.device) if r)
+            absent = now is not None and resolve(endpoint, now).presence is Presence.ABSENT
+            if absent or (failed and failed in map(_folded, roots)):
+                return f"{words} {roots[0]}" if roots else words
+        return ""
+
+    def _gone(self, index: int, gone: str, replaced: str) -> Tuple[Outcome, Tuple[str, ...], str]:
+        """The outcome, reasons and detail of a pair whose drive went away (``_went_away``),
+        recorded in place of ``replaced``, which goes to the diagnostic log so a wrong
+        attribution can still be told."""
+        diagnostics.note(f"run {self.run_id}: destination {index}: {gone} went away; recorded in place of: "
+                         f"{replaced}")
+        return (Outcome.INTERRUPTED if self.wrote else Outcome.ABSENT, (DRIVE_WENT_AWAY,),
+                f"{gone} went away while the run worked on it")
 
     def _listed(self, entries: int) -> None:
         """A listing's progress: published, and a safe point."""
@@ -1389,6 +1465,7 @@ class _Run:
         then about every selected remote folder before the source is listed, which decides
         whether a snapshot is needed (``_copies_to``), and that session serves the first pair."""
         status = self.status
+        self.volumes = tuple(volumes)
         try:
             self.engine = open_engine(contents.preferences.engine_path)
             status.engine_version = self.engine.version
@@ -1423,6 +1500,7 @@ class _Run:
             if index == held:
                 held = None
             confirmation = ticket.pairs.get(self.job.destinations[index - 1].marker_id) if ticket else None
+            self.wrote = False
             try:
                 self._destination(index, contents, source, volumes, sync_roots, report, context, confirmation)
             except KeyboardInterrupt:
@@ -1430,7 +1508,12 @@ class _Run:
                             detail="the run was interrupted at the console; the next run converges")
                 raise
             except Exception as exc:  # a run that fails unexpectedly still leaves a record
-                self.record_unexpected([index], exc, f"destination {index} failed unexpectedly")
+                gone = self._went_away(index, exc)
+                if not gone:
+                    self.record_unexpected([index], exc, f"destination {index} failed unexpectedly")
+                elif all(r.destination_index != index for r in self.records):
+                    outcome, reasons, detail = self._gone(index, gone, f"{type(exc).__name__}: {exc}")
+                    self.record(index, outcome, reasons=reasons, detail=detail)
             if self.control.cancel is not None:
                 break
         self.record_rest(remaining, Outcome.CANCELLED, ("cancelled",), "not started")
@@ -1487,7 +1570,12 @@ class _Run:
         source_unbacked = ([s.path for s in source_skipped if s.reason in UNBACKED_SOURCE_SKIPS]
                            + [s.path for s in left_out])
         if pair.outcome is not None:
-            self.record(index, pair.outcome, reasons=pair.reasons, detail=pair.detail, started=started, plan=plan,
+            outcome, reasons, detail = pair.outcome, pair.reasons, pair.detail
+            if outcome in (Outcome.STOPPED, Outcome.HELD) and _DRIVE_CAUSED.intersection(reasons):
+                gone = self._went_away(index)
+                if gone:
+                    outcome, reasons, detail = self._gone(index, gone, f"{', '.join(reasons)}: {detail}")
+            self.record(index, outcome, reasons=reasons, detail=detail, started=started, plan=plan,
                         skipped=source_skips, unbacked=source_unbacked, source_read=source.read,
                         cleanup=pair.cleanup, space=self._space(pair), encrypted=_encrypts(pair))
             return
@@ -1518,6 +1606,7 @@ class _Run:
                         source_read=source.read, cleanup=pair.cleanup, space=self._space(pair),
                         encrypted=_encrypts(pair))
             return
+        self.wrote = True
         delete = pair.content is Content.DELETE and decision.applies_removals
         status.planned = _counts_planned(plan, delete)
         if delete and plan.deleted:
@@ -1543,6 +1632,13 @@ class _Run:
             outcome, reasons, detail = Outcome.HELD, decision.reasons, decision.describe()
         else:
             outcome, reasons, detail = Outcome.COMPLETED, (), ""
+        # A drive gone mid-apply fails the engine, or each move and changed file one by one.
+        if result.cancelled is None and not result.destination_failure and (
+                result.engine_failure or result.errors or result.skipped):
+            gone = self._went_away(index)
+            if gone:
+                outcome, reasons, detail = self._gone(index, gone, f"{', '.join(reasons) or outcome.value}: "
+                                                                   f"{detail or '; '.join(result.errors[:3])}")
         self.record(index, outcome, reasons=reasons, detail=detail, started=started, plan=plan, result=result,
                     skipped=skipped, unbacked=unbacked, errors=result.errors, source_read=source.read,
                     destination_root=storage, cleanup=pair.cleanup, space=self._space(pair),

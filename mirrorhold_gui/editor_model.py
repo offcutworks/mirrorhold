@@ -23,10 +23,12 @@ Deleting old versions is the only permanent deletion a job's settings make the t
 by itself — a first run's of what its folder held is answered in that run's preview — so a
 save that switches it on or lowers its days asks first (``cleanup_question``).
 
-Two rules come from what a job's destinations already hold: the source of a job that
-has run is not editable (a new source would turn its next run into replacing every
-destination's contents), and a destination is never moved in place (its marker belongs
-to its folder) — it is removed and another one added.
+Two rules come from what a job's destinations already hold. The source of a job that has
+run stays editable (the maintainer's decision of 2026-12-14), but a new one turns its next
+run into replacing each destination's backup with the new source's files, so it is warned
+of under *Checks* and a save asks first (``source_question``); a folder moved whole, its
+files unchanged, copies nothing again. And a destination is never moved in place (its
+marker belongs to its folder) — it is removed and another one added.
 
 A folder is typed or chosen, and a typed one is read as the command line's ``add`` reads
 its paths (``endpoint_from_path``), so a wrong path is refused with the same words. The
@@ -89,6 +91,9 @@ SOURCE_MISSING = "this folder does not exist"
 NEW_FOLDER_NOTE = "A folder that does not exist yet is made by the first backup."
 EXCLUSION_KEPT = "exclusion-kept-relative"
 """The code of the note that a pattern naming a full path inside the source is kept relative."""
+SOURCE_CHANGED = "source-changed"
+SOURCE_CHANGED_LINE = ("This job has run: its next run makes each destination's backup a copy of the new source, "
+                       "moving into versions what the new source does not hold.")
 ASKING_REMOTE = "Asking the engine about the remote folders..."
 
 SNAPSHOT_NOTE = ("Files are read from a moment's copy of the drive, so files that programs keep open are backed up "
@@ -129,7 +134,7 @@ class CheckResult:
 class JobDraft:
     name: str = ""
     source: Optional[Endpoint] = None
-    source_editable: bool = True
+    has_run: bool = False                  # a run may have written to a destination: a new source is warned of
     read_from_snapshot: bool = True
     destinations: List[DraftDestination] = field(default_factory=list)
     sync_client_artefacts: bool = True
@@ -156,8 +161,8 @@ class JobDraft:
     base: Optional[Job] = None
 
     @classmethod
-    def from_job(cls, job: Job, *, source_editable: bool) -> "JobDraft":
-        draft = cls(name=job.name, source=job.source.endpoint, source_editable=source_editable,
+    def from_job(cls, job: Job, *, has_run: bool) -> "JobDraft":
+        draft = cls(name=job.name, source=job.source.endpoint, has_run=has_run,
                     read_from_snapshot=job.source.read_from_snapshot,
                     destinations=[DraftDestination(d.endpoint, d.marker_id, d.switched_on) for d in job.destinations],
                     sync_client_artefacts=job.source.default_exclusions.sync_client_artefacts,
@@ -199,8 +204,6 @@ class JobDraft:
     def set_source(self, path: str, volumes: Sequence[VolumeInfo]) -> None:
         """Raises EndpointError for a path on no present local volume, and for one where
         nothing exists."""
-        if not self.source_editable:
-            raise EndpointError("the source of a job that has run cannot change; make a new job instead")
         source = endpoint_from_path(path, volumes)
         if not os.path.exists(path):        # a file is left to validation, which says it is not a folder
             raise EndpointError(f"{path}: {SOURCE_MISSING}")
@@ -208,8 +211,7 @@ class JobDraft:
 
     def clear_source(self) -> None:
         """No source: the source's field is empty or holds a wrong path."""
-        if self.source_editable:
-            self.source = None
+        self.source = None
 
     def add_destination(self, path: str, volumes: Sequence[VolumeInfo]) -> None:
         """Raises EndpointError for a path on no present local volume; a folder not made
@@ -387,7 +389,8 @@ def check(draft: JobDraft, volumes: Sequence[VolumeInfo], sync_roots: Sequence[S
           remote_setup: Optional[RemoteSetup] = None, asking: bool = False) -> CheckResult:
     """The draft as a job, and every check on it: input problems, then the core's
     findings, refused first, but for those that say nothing about this job
-    (``_NOT_LISTED``). ``store_path``: the job file in use — with it, the checks look at
+    (``_NOT_LISTED``), with a new source for a job that has run warned of ahead of the
+    other warnings. ``store_path``: the job file in use — with it, the checks look at
     this computer too (``ValidationContext.on_this_computer``). ``remote_setup``: what the
     engine last said of the remote destinations; ``asking``: it is being asked again, so
     that what it has not said yet is said to wait, and the job cannot be saved yet. A
@@ -412,7 +415,10 @@ def check(draft: JobDraft, volumes: Sequence[VolumeInfo], sync_roots: Sequence[S
     level = {Severity.REFUSED: REFUSED, Severity.WARNING: WARNING, Severity.NOTICE: NOTE}
     checks = [Check(level[f.severity], sentence(f"{f.subject}: {window_reason(f.message)}."), f.code)
               for f in sorted(report.findings, key=lambda f: order[f.severity]) if f.code not in _NOT_LISTED
-              and not (asking and f.code == REMOTE_UNREACHABLE)] + kept
+              and not (asking and f.code == REMOTE_UNREACHABLE)]
+    if _new_source(job, draft.base, draft.has_run):
+        checks.insert(sum(c.level == REFUSED for c in checks), Check(WARNING, SOURCE_CHANGED_LINE, SOURCE_CHANGED))
+    checks += kept
     if asking:
         checks.append(Check(NOTE, ASKING_REMOTE, "asking-remote"))
     return CheckResult(job, tuple(checks), asking)
@@ -429,6 +435,39 @@ def cleanup_question(job: Job, base: Optional[Job]) -> Optional[str]:
         return None
     return (f"From the next run on, version batches older than {counted(days, 'day')} are deleted "
             f"permanently from this job's destinations.")
+
+
+def _new_source(job: Job, base: Optional[Job], has_run: bool) -> bool:
+    """Whether a save gives a job that has run another folder to back up while it keeps a
+    destination a run may have written to; a destination added in the editor holds no backup
+    of the job, and its first run waits for the user. Windows reads a path in any case, so a
+    source typed again in another case is the same folder."""
+    if not has_run or base is None:
+        return False
+    if not {d.marker_id for d in base.destinations} & {d.marker_id for d in job.destinations}:
+        return False
+    new, old = job.source.endpoint, base.source.endpoint
+    return new.volume != old.volume or os.path.normcase(new.path) != os.path.normcase(old.path)
+
+
+def source_question(job: Job, base: Optional[Job], has_run: bool, volumes: Sequence[VolumeInfo]) -> Optional[str]:
+    """The question a save asks first when it gives a job that has run a new source, or None.
+    The next run plans each destination's backup against the new source as against any
+    changed source, so the removal holds judge it and an unattended run may start it."""
+    if not _new_source(job, base, has_run):
+        return None
+    old, new = (describe_folder(resolve(e, volumes)) for e in (base.source.endpoint, job.source.endpoint))
+    words = [f"The source changes from {old} to {new}.",
+             "The next run makes each destination's backup of this job a copy of the new source. What the backup "
+             "holds that the new source does not moves into versions, and a file both hold that differs is "
+             "replaced, its old copy moving into versions too. If the new source is the old folder moved, with its "
+             "files unchanged, nothing is copied again. Removals above the job's holds wait for your review."]
+    days = job.version_cleanup.keep_days
+    if days is not None:
+        words.append(f"What moves into versions is deleted permanently once it is older than {counted(days, 'day')}.")
+    if job.switched_on and (job.triggers.on_arrival or job.triggers.schedule is not None):
+        words.append("The next run may start by itself.")
+    return " ".join(words)
 
 
 def typed_path(text: str) -> str:

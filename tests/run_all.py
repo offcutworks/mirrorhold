@@ -43,6 +43,7 @@ MODULES = [
     "test_remote_runs",
     "test_remote_maintenance",
     "test_remote_window",
+    "test_encrypt_window",
     "test_run",
     "test_live_sources",
     "test_maintenance",

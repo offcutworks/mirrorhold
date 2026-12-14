@@ -19,7 +19,11 @@ whose space cannot be asked; the engine's leftovers; the version cleanup and wha
 reappeared after a move into versions; a shared destination; a scheduled run; an upload
 outlasting the bound on an engine making no progress; a run asking a request left
 unanswered again as an unattended activity does, its waiting ended by a cancel, and a
-preview once more; and that no file the runs write holds a secret of the configuration. Without the engine: which
+preview once more; a listing, renames and moves into versions keeping several requests in
+flight, a cancel ending a listing and a chain of renames ending as one request at a time does;
+and that no file the runs write holds a secret of the configuration. Without the engine: the
+items of a step made several at once, a cancel and a failure ending them once those begun have
+ended; which
 destinations an arrival runs, the gate on a destination whose free space is unknown, what a
 record says the service may keep, and the run's notice for a remote."""
 import io
@@ -45,15 +49,15 @@ from mirrorhold.automation.automatic import run_scheduled
 from mirrorhold.cli import EXIT_OK, main
 from mirrorhold.endpoints.endpoint import RemoteEndpoint
 from mirrorhold.endpoints.volumes import FixedVolumeSource
-from mirrorhold.engine.rclone import Configuration, RemoteRoot, open_engine, run_engine
-from mirrorhold.engine.remote import ASK_ONCE_MORE, UNATTENDED_WAITS, RemoteEntry, RemoteSession
+from mirrorhold.engine.rclone import PARALLEL_REQUESTS, Configuration, RemoteRoot, open_engine, run_engine
+from mirrorhold.engine.remote import ASK_ONCE_MORE, UNATTENDED_WAITS, RemoteEntry, RemoteFeatures, RemoteSession
 from mirrorhold.jobs.model import (HoldThresholds, Notifications, Preferences, RemoteSettings, Triggers, Unlock,
                                    VersionCleanup, new_job)
 from mirrorhold.jobs.store import ConfigStore, StoreContents
 from mirrorhold.locations import runtime_layout
 from mirrorhold.notifications.message import notice_for
 from mirrorhold.planning.listing import Entry, Side, TreeListing
-from mirrorhold.planning.plan import build_plan
+from mirrorhold.planning.plan import Rename, build_plan
 from mirrorhold.contract_errors import ContractError
 from mirrorhold.engine.remote import RemoteError, Space as ServiceSpace
 from mirrorhold.maintenance.cleanup import CleanupReport, ExpiredBatch
@@ -796,6 +800,210 @@ class SecretsTest(RemoteRunCase):
             data = item.read_bytes() if isinstance(item, Path) else self.session.read(*item)
             for secret in secrets:
                 self.assertNotIn(secret.encode("utf-8"), data, item)
+
+
+class InFlight:
+    """A wrapper of ``original`` counting the calls in flight at once, each held ``hold``
+    seconds so calls made at once overlap; ``most`` is the most seen."""
+
+    def __init__(self, original, hold: float = 0.05):
+        self.original, self.hold = original, hold
+        self.now = self.most = self.calls = 0
+        self.lock = threading.Lock()
+
+    def __call__(self, *args, **options):
+        with self.lock:
+            self.now += 1
+            self.calls += 1
+            self.most = max(self.most, self.now)
+        try:
+            time.sleep(self.hold)
+            return self.original(*args, **options)
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+class ParallelRequestsTest(RemoteRunCase):
+    """A remote's listing, renames and moves into versions keep several requests in flight,
+    and end as one request at a time would."""
+
+    def test_a_tree_is_listed_whole_with_folders_asked_for_at_once(self):
+        job, root = self.job_onto("local", "Wtree")
+        files = {f"d{i}\\e{j}\\f.txt": "x" * (i + 1) for i in range(6) for j in range(3)}
+        self.seed(job, {**files, "top.txt": "t"})
+        spy = InFlight(self.session.list_folder)
+        with mock.patch.object(self.session, "list_folder", spy):
+            listing = RemoteStorage(self.session, root).list_tree(drive_root=False)
+            found = self.session.list_tree(root)
+        self.assertEqual(sorted(e.path for e in listing.files.values()), sorted([*files, "top.txt"]))
+        self.assertEqual(len(listing.dirs), 6 + 6 * 3)
+        self.assertEqual({e.path for e in found if not e.is_dir and not e.path.startswith(MANAGEMENT)},
+                         {*files, "top.txt"})
+        self.assertGreater(spy.most, 1, "folders asked for at once")
+        self.assertLessEqual(spy.most, PARALLEL_REQUESTS)
+
+    def test_a_cancel_ends_the_listing_between_two_folders(self):
+        job, root = self.job_onto("local", "Wstop")
+        self.seed(job, {f"d{i}\\f.txt": "x" for i in range(12)})
+        told = []
+
+        def progress(seen):
+            told.append(seen)
+            if len(told) == 3:
+                raise RuntimeError("cancelled")
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self.session.list_tree(root, progress=progress)
+
+    def test_renames_and_moves_into_versions_are_made_at_once_and_counted(self):
+        job, root = self.job_onto("local", "Wmove", holds=HoldThresholds(count_floor=100, percent=100, share=None))
+        files = {f"r{i}.txt": "r" * (i + 1) for i in range(10)}
+        files.update({f"gone{i}.txt": "g" * (20 + i) for i in range(10)})
+        self.seed(job, files)
+        src = self.vol_s / job.name
+        (src / "moved").mkdir()
+        for i in range(10):
+            os.replace(src / f"r{i}.txt", src / "moved" / f"r{i}.txt")
+            (src / f"gone{i}.txt").unlink()
+        spy = InFlight(RemoteStorage.move)
+        with mock.patch.object(RemoteStorage, "move", lambda storage, *a, **o: spy(storage, *a, **o)):
+            record = self.only(self.run_now(job))
+        self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+        self.assertEqual((record.done["renamed"], record.done["moved_to_versions"]), (10, 10))
+        self.assertEqual(self.files(root), {f"moved\\r{i}.txt": i + 1 for i in range(10)})
+        self.assertEqual(self.files(root, record.versions_batch.replace("/", "\\")),
+                         {f"gone{i}.txt": 20 + i for i in range(10)})
+        self.assertGreater(spy.most, 1, "moves made at once")
+
+    def test_a_chain_of_renames_ends_as_one_rename_at_a_time_does(self):
+        """b.txt became c.txt and a.txt became b.txt: the two renames name b.txt both, so they
+        are made one at a time in the plan's order, as on a destination taking one request at
+        a time, beside renames made at once."""
+        def chain(folder: str):
+            job, root = self.job_onto("local", folder, holds=HoldThresholds(count_floor=100, percent=100,
+                                                                             share=None))
+            self.seed(job, {"a.txt": "a", "b.txt": "bb", **{f"s{i}.txt": "s" * (10 + i) for i in range(6)}})
+            src = self.vol_s / job.name
+            os.replace(src / "b.txt", src / "c.txt")
+            os.replace(src / "a.txt", src / "b.txt")
+            for i in range(6):
+                os.replace(src / f"s{i}.txt", src / f"t{i}.txt")
+            record = self.only(self.run_now(job))
+            return record.outcome, record.done["renamed"], record.skipped_total, self.files(root)
+
+        with mock.patch.object(RemoteStorage, "parallel_requests", new_callable=mock.PropertyMock, return_value=1):
+            one_at_a_time = chain("Wchain1")
+        at_once = chain("Wchain8")
+        self.assertEqual(at_once, one_at_a_time)
+        self.assertEqual({k: v for k, v in at_once[3].items() if k.startswith("t")},
+                         {f"t{i}.txt": 10 + i for i in range(6)})
+
+
+class FolderMoveTest(RemoteRunCase):
+    """A folder moved whole at the source: one move on a service that moves folders in one
+    operation of its own, file by file on one that does not; the same files either way."""
+
+    def test_a_folder_moved_whole_is_one_move_where_the_service_moves_folders(self):
+        for backend in ("local", "s3"):
+            with self.subTest(backend=backend):
+                job, root = self.job_onto(backend, f"F{backend}",
+                                          holds=HoldThresholds(count_floor=100, percent=100, share=None))
+                self.seed(job, {**{f"old\\f{i}.txt": "x" * (i + 1) for i in range(6)}, "old\\sub\\deep.txt": "d" * 20,
+                                "keep.txt": "k"})
+                src = self.vol_s / job.name
+                (src / "archive").mkdir()
+                os.replace(src / "old", src / "archive" / "new")
+                spy = InFlight(RemoteStorage.move, hold=0.0)
+                calls = []
+
+                def move(storage, old, new, **options):
+                    calls.append((old, new, options.get("folder")))
+                    return spy(storage, old, new, **options)
+
+                with mock.patch.object(RemoteStorage, "move", move):
+                    record = self.only(self.run_now(job))
+                self.assertEqual(record.outcome, Outcome.COMPLETED, record)
+                self.assertEqual((record.done["renamed"], record.done["files_copied"]), (7, 0))
+                self.assertEqual(self.files(root), {**{f"archive\\new\\f{i}.txt": i + 1 for i in range(6)},
+                                                    "archive\\new\\sub\\deep.txt": 20, "keep.txt": 1})
+                moves_folders = RemoteStorage(self.session, root).features.moves_folders
+                if moves_folders:
+                    self.assertEqual(calls, [("old", "archive\\new", True)])
+                else:
+                    self.assertEqual(len(calls), 7, calls)
+                    self.assertTrue(all(folder is False for _, _, folder in calls), calls)
+
+
+class EachTest(unittest.TestCase):
+    """``apply._each``: one at a time and in order on a drive; on a remote several at once,
+    a cancel and a failure ending them once those begun have ended, counted."""
+
+    def test_one_worker_goes_one_at_a_time_in_order(self):
+        steps = []
+        done = list(apply._each([1, 2, 3], lambda n: n * 10, lambda: steps.append(1), 1))
+        self.assertEqual(done, [(1, 10), (2, 20), (3, 30)])
+        self.assertEqual(len(steps), 3)
+
+    def test_several_workers_keep_that_many_in_flight(self):
+        """Each call waits for two others to be in flight, so it ends only if three are."""
+        together = threading.Barrier(3, timeout=10.0)
+
+        def work(n):
+            together.wait()
+            return n * 10
+
+        spy = InFlight(work, hold=0.0)
+        done = dict(apply._each(range(9), spy, lambda: None, 3))
+        self.assertEqual(done, {n: n * 10 for n in range(9)})
+        self.assertEqual(spy.most, 3)
+
+    def test_a_cancel_ends_them_once_those_begun_have_ended(self):
+        begun = []
+
+        def step():
+            if len(begun) == 4:
+                raise RuntimeError("cancelled")
+            begun.append(1)
+
+        given = []
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            for item, _ in apply._each(range(10), InFlight(lambda n: n), step, 3):
+                given.append(item)
+        self.assertEqual(sorted(given), [0, 1, 2, 3], "every item begun is given back")
+
+    def test_a_failure_is_raised_once_the_others_begun_have_ended(self):
+        def work(n):
+            if n == 1:
+                raise StorageError("the sync engine did not answer: invented")
+            time.sleep(0.2)
+            return n
+
+        given = []
+        with self.assertRaises(StorageError):
+            for item, _ in apply._each(range(6), work, lambda: None, 3):
+                given.append(item)
+        self.assertIn(0, given)
+        self.assertIn(2, given)
+        self.assertNotIn(1, given)
+        self.assertTrue(all(n < 3 for n in given), "nothing begun after the failure")
+
+    def test_a_service_keeping_two_entries_of_one_name_takes_its_moves_one_at_a_time(self):
+        def features(duplicates: bool) -> RemoteFeatures:
+            return RemoteFeatures(moves=True, copies=False, moves_folders=True, precision_ns=1, hashes=(),
+                                  reports_space=True, keeps_empty_folders=True, case_insensitive=True,
+                                  duplicate_names=duplicates, partial_uploads=False, deletes_folders=True,
+                                  encrypted=False)
+
+        root = RemoteRoot("cloud", "Backups")
+        self.assertEqual(RemoteStorage(None, root, features(False)).parallel_requests, PARALLEL_REQUESTS)
+        self.assertEqual(RemoteStorage(None, root, features(True)).parallel_requests, 1)
+
+    def test_renames_sharing_a_path_are_kept_in_order(self):
+        chain = [Rename("a.txt", "b.txt", 1), Rename("b.txt", "c.txt", 2)]
+        alone = [Rename("x.txt", "y\\x.txt", 3), Rename("Z.txt", "z.txt", 4)]
+        free, chained = apply._independent([chain[0], alone[0], chain[1], alone[1]])
+        self.assertEqual((free, chained), (alone, chain))
 
 
 class WithoutEngineTest(unittest.TestCase):

@@ -55,7 +55,10 @@ Caveats
 -------
 - On a drive a move is a rename on the destination's own volume, atomic; on a remote it is
   the service's move, or a copy and a delete where the service only copies within itself
-  (S3), each keeping the file's time (measured on the engine's loopback backends).
+  (S3), each keeping the file's time (measured on the engine's loopback backends). A move
+  of a known file or folder (``move``'s ``folder``) is the move alone; one of what is not
+  known asks first. A folder moves whole in one operation on a drive and on a service that
+  moves folders itself (``moves_folders_whole``); elsewhere the engine moves it file by file.
 - A service with no folders of its own lists any folder as if it were there, keeps no empty
   folder and makes a file's folders as the file arrives: ``is_folder`` there means a folder
   that holds something, and a listing cannot tell a missing destination folder from an

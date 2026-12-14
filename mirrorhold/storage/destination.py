@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Callable, Optional, Sequence, Tuple
 
 from .. import exchange
+from ..engine.rclone import VersionsKept
 
 if TYPE_CHECKING:
     from ..engine.rclone import Configuration, CryptCheck, Root
@@ -134,6 +135,26 @@ class DestinationStorage(ABC):
         destination itself removes it: a service with a trash, or older versions, of its own."""
         return False
 
+    @property
+    def versions_kept(self) -> VersionsKept:
+        """The files changed here so far — moved, written or given a time — whose earlier
+        versions the service kept against its storage, though asked to remove them; read before
+        and after a piece of work, the difference is that work's (``VersionsKept.since``).
+        Nothing on a folder of this computer, which keeps no versions of its own."""
+        return VersionsKept()
+
+    @property
+    def moves_folders_whole(self) -> bool:
+        """Whether a folder moves whole in one operation here, whatever it holds: on a folder
+        of this computer, a rename."""
+        return True
+
+    @property
+    def parallel_requests(self) -> int:
+        """How many independent operations — moves, chiefly — a run keeps in flight at once
+        here: one on a folder of this computer, where each takes no time worth overlapping."""
+        return 1
+
     # --- reading ---------------------------------------------------------------------
 
     @abstractmethod
@@ -237,12 +258,13 @@ class DestinationStorage(ABC):
         """The folder and those it lies in."""
 
     @abstractmethod
-    def move(self, old: str, new: str, *, parents: bool = True) -> None:
+    def move(self, old: str, new: str, *, parents: bool = True, folder: Optional[bool] = None) -> None:
         """Move a file or a folder whole within the destination — a change of case alone
         included — keeping its time; with ``parents``, the folders ``new`` lies in are made
-        first. FileNotFoundError when nothing is at ``old``, or, without ``parents``, when
-        the folder ``new`` lies in is not there; the caller that must not replace what is at
-        ``new`` looks first."""
+        first. ``folder``: what is at ``old``, where the caller knows it — a kind that would
+        look first then does not. FileNotFoundError when nothing is at ``old``, or, without
+        ``parents``, when the folder ``new`` lies in is not there; the caller that must not
+        replace what is at ``new`` looks first."""
 
     @abstractmethod
     def remove_file(self, relative: str) -> None:

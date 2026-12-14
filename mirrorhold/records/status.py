@@ -12,10 +12,10 @@ run identifier:
   when the run began, which an edit of the job since may have changed, so an observer
   finds a destination by its marker, never by its number — the destinations it has
   finished, the pair in progress (none while it waits between two), how
-  many entries the listing in progress has seen, how many of the changed files the step
-  in progress has examined (their signatures read while planning, each opened before
-  the copy), the plan's totals and what is done against them (files found identical
-  included), the files in flight and the files the engine is comparing, rate and time left, and whether it is paused or cancelling; and what
+  many entries the listing in progress has seen, how far the step in progress is (the
+  changed files whose signatures are read while planning, each opened before the copy, the
+  renames made or passed over, the files moved into versions), the plan's totals and what
+  is done against them (files found identical included), the files in flight and the files the engine is comparing, rate and time left, and whether it is paused or cancelling; and what
   admission needs (``records.admission``): the folders it reads and writes and the
   drives they lie on, whether it holds them, what it waits for and its place in line, whether
   it was asked to work again after a pause and waits for its drives, and what its gate let it
@@ -160,7 +160,7 @@ class LiveStatus:
     engine_version: Optional[str] = None
     engine_pid: Optional[int] = None
     listed: int = 0                                        # entries the listing in progress has seen
-    examined: int = 0                                      # changed files the step in progress has examined
+    examined: int = 0                                      # items the counted step in progress has dealt with
     to_examine: int = 0                                    # of these; 0 outside such a step
     planned: Dict[str, int] = field(default_factory=lambda: dict.fromkeys(PLANNED_KEYS, 0))
     done: Dict[str, int] = field(default_factory=lambda: dict.fromkeys(DONE_KEYS, 0))

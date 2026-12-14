@@ -7,9 +7,10 @@ commands of their own (``rclone.Transfer``, ``rclone.CryptCheck``): the remote's
 its free space, a folder's listing or a file's entry — with sizes, times and the fingerprints
 the service keeps, every kind or the kinds asked for — a file's leading bytes, its whole
 content or its content read as a stream, writing a small file, moving a file or a folder
-within the remote, making a folder, and deleting a file or a folder whole; and the
-fingerprint of a file of this computer of a kind only the engine computes. The core decides
-every one of them; the engine only performs it.
+within the remote, making a folder, and deleting a file or a folder whole; the fingerprint
+of a file of this computer of a kind only the engine computes; the names an encrypted remote
+gives files on the remote beneath; and the one change it makes to the configuration, adding
+a remote (``make_remote``). The core decides every one of them; the engine only performs it.
 
 One engine serves a whole session, so an encrypted configuration is unlocked once, by its
 password command, and every connection the services allow is kept between operations. The
@@ -45,6 +46,12 @@ one request held up from a service that holds up every request. A pause that wai
 a request waits on every asking; a cancel ends the waiting between two, and waits only on
 the asking in flight.
 
+The engine is started with ``NO_SERVICE_VERSIONS``, so on OneDrive for Business and
+SharePoint it removes the earlier versions the service keeps of every file it moves, writes
+or sets the time of. Where the service does not let it, the work stands — the file moved,
+written or given its time — and the session counts the file (``versions_kept``), telling the
+first to ``note``.
+
 Measured on the pinned engine against its own loopback S3, WebDAV and SFTP servers and its
 local and encrypted backends (``tests/test_engine_contract.py``):
 
@@ -53,7 +60,15 @@ local and encrypted backends (``tests/test_engine_contract.py``):
   its modification time; every backend measured kept a file's time through a move of the
   file or of its folder.
 - An encrypted remote answers the ``encode`` backend command and no other kind does, which
-  is how ``RemoteFeatures.encrypted`` is known without reading the configuration.
+  is how ``RemoteFeatures.encrypted`` is known without reading the configuration; its
+  answer is the list of names asked about, as the remote beneath holds them. What an
+  encrypted remote lies over is in no answer: ``operations/fsinfo`` names the encrypted
+  remote alone.
+- ``config/create``, told the passwords are plain and to ask no question, writes the remote
+  into the configuration — locked again with its password where it was locked — its
+  passwords obscured as rclone keeps them, and answers an empty state and error; the remote
+  is listed at once. At the engine's default level of logging it logs nothing of what it
+  was given.
 - S3 reports that it empties a trash of its own (``CleanUp``, which on S3 removes uploads
   never finished); a local remote does not. A service reporting it may keep what is
   deleted until it is emptied (``RemoteFeatures.empties_trash``).
@@ -87,13 +102,15 @@ import urllib.error
 import urllib.parse
 import uuid
 from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Mapping, Optional, Sequence, Tuple, TypeVar
+from typing import BinaryIO, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
-from .rclone import (LOCAL_ENCODING, UNANSWERED, Configuration, Engine, EngineError, RemoteControl, RemoteRoot,
-                     _Windows, engine_name, local_name, remote_path, start_controlled, without_queries)
+from .rclone import (LOCAL_ENCODING, NO_SERVICE_VERSIONS, PARALLEL_REQUESTS, UNANSWERED, Configuration, Engine,
+                     EngineError, RemoteControl, RemoteRoot, VersionsKept, _Windows, engine_name, local_name,
+                     remote_path, start_controlled, versions_kept_reason, without_queries)
 
 MODTIME_NOT_SUPPORTED_NS = 100 * 365 * 24 * 3600 * 10 ** 9
 """The precision a backend reports when it keeps no modification time (rclone's
@@ -119,11 +136,23 @@ Note = Callable[[str], None]
 _SAID_KEPT = 50
 """The engine's latest lines a session keeps, each with when it came."""
 
+_RC_FAILURE = re.compile(r'\brc: "[^"]+": error: ')
+"""How the engine's remote control logs a request it refused, besides answering it so
+(measured): the request's caller reads that answer, so such a line counts nothing twice."""
+
 _T = TypeVar("_T")
 
 ListingProgress = Callable[[int], None]
-"""Told the number of entries seen so far, after each folder; an exception it raises ends
-the listing and reaches the caller, and while it does not return, nothing is listed."""
+"""Told the number of entries seen so far, before each folder is asked for; an exception it
+raises ends the listing and reaches the caller, and while it does not return, no further
+folder is asked for."""
+
+Visit = Callable[[str, Optional[Tuple["RemoteEntry", ...]]], Iterable[str]]
+"""Given a folder a walk listed and its entries — None when it is not there — and returns the
+folders below it to list next."""
+
+Failed = Callable[[str, "RemoteError"], None]
+"""Given a folder whose listing failed and why; raising ends the walk."""
 
 
 class RemoteError(EngineError):
@@ -334,14 +363,16 @@ class RemoteSession:
         self.configuration = configuration
         self._note: Note = note or (lambda text: None)
         self._asking = asking
+        self._settle_lock = threading.Lock()
         self._control = RemoteControl()
         self._said: deque = deque(maxlen=_SAID_KEPT)     # (monotonic time, line)
         self._said_lock = threading.Lock()
+        self._versions_kept = VersionsKept()             # guarded by _said_lock
         self._job = None
         try:
             self._process, self._job = start_controlled(
-                engine, ["rcd", "--rc-serve", "--local-encoding", LOCAL_ENCODING], self._control,
-                configuration=configuration)
+                engine, ["rcd", "--rc-serve", "--local-encoding", LOCAL_ENCODING, *NO_SERVICE_VERSIONS],
+                self._control, configuration=configuration)
         except EngineError as exc:
             self._control.close()
             raise RemoteError(str(exc)) from None
@@ -356,8 +387,29 @@ class RemoteSession:
         for line in self._process.stderr:
             line = line.strip()
             if line:
+                said = without_queries(line)
                 with self._said_lock:
-                    self._said.append((time.monotonic(), without_queries(line)))
+                    self._said.append((time.monotonic(), said))
+                reason = versions_kept_reason(said)
+                if reason is not None and not _RC_FAILURE.search(said):
+                    self._kept(reason)
+
+    def _kept(self, reason: str) -> None:
+        """One more file whose earlier versions the service kept (``NO_SERVICE_VERSIONS``):
+        counted, and the first of the session told to ``note`` with the service's reason."""
+        with self._said_lock:
+            first = not self._versions_kept.files
+            self._versions_kept = VersionsKept(self._versions_kept.files + 1, reason)
+        if first:
+            self._note(f"remote session: the service did not let the engine remove the earlier versions of a file "
+                       f"it changed, which stay counted against its storage: {reason}")
+
+    @property
+    def versions_kept(self) -> VersionsKept:
+        """The files the session changed — moved, written or given a time — whose earlier
+        versions the service kept, since it started."""
+        with self._said_lock:
+            return self._versions_kept
 
     def _said_since(self, moment: float) -> Tuple[str, ...]:
         """The engine's lines that came at ``moment`` or later, of those kept."""
@@ -439,8 +491,13 @@ class RemoteSession:
         ``give_up`` says so; the last left unanswered, or a first not asked again, is raised,
         and one asked again that the engine refuses raises its ``RemoteError`` as a first
         would. A request the session's own asking leaves unanswered, or gives up on, settles
-        the session (``_settle``)."""
+        the session (``_settle``); a request of that asking still being asked again then — one
+        of several made at once — is not asked again."""
         own, asking = asking is None, asking or self._asking
+
+        def settled() -> bool:
+            return own and self._asking is not asking
+
         started = time.monotonic()
         try:
             return attempt()
@@ -456,13 +513,21 @@ class RemoteSession:
                 self._note(f"{head}; the engine has ended, so it is not asked again; the engine said meanwhile: "
                            f"{heard}")
                 raise unanswered
+            if settled():
+                self._note(f"{head}; it is not asked again, since another request found the remote not answering; "
+                           f"the engine said meanwhile: {heard}")
+                raise unanswered
             if asking.give_up():
                 self._note(f"{head}; it is not asked again, since the work it serves is being cancelled; the engine "
                            f"said meanwhile: {heard}")
                 self._settle(own, asking)
                 raise unanswered
             self._note(f"{head}; {asking.plan(asked)}; the engine said meanwhile: {heard}")
-            if not self._waited(asking, asking.waits[asked - 1]):
+            if not self._waited(asking, asking.waits[asked - 1], settled):
+                if settled():
+                    self._note(f"remote session: {what} is not asked again: another request found the remote not "
+                               f"answering")
+                    raise unanswered
                 self._note(f"remote session: {what} is not asked again: the work it serves is being cancelled")
                 self._settle(own, asking)
                 raise unanswered
@@ -489,11 +554,11 @@ class RemoteSession:
         raise unanswered                     # not reached: the last asking returns or raises
 
     @staticmethod
-    def _waited(asking: Asking, seconds: float) -> bool:
-        """Wait ``seconds`` before asking again; False once ``asking``'s ``give_up`` says so,
-        looked at every ``GIVE_UP_LOOK`` through the wait."""
+    def _waited(asking: Asking, seconds: float, settled: Callable[[], bool] = _never) -> bool:
+        """Wait ``seconds`` before asking again; False once ``asking``'s ``give_up`` or
+        ``settled`` says so, each looked at every ``GIVE_UP_LOOK`` through the wait."""
         deadline = time.monotonic() + seconds
-        while not asking.give_up():
+        while not asking.give_up() and not settled():
             left = deadline - time.monotonic()
             if left <= 0:
                 return True
@@ -504,11 +569,16 @@ class RemoteSession:
         """After the session's own asking left a request unanswered or gave up on it: every
         later request of the session is asked once more at once. The remote has shown it does
         not answer, and what the activity asks next records how it ended — the versions batch
-        it left, the space a record reports — which is not worth that wait again."""
-        if own and asking != ASK_ONCE_MORE:
+        it left, the space a record reports — which is not worth that wait again. Settled once,
+        whichever of several requests made at once settles it first."""
+        if not own or asking == ASK_ONCE_MORE:
+            return
+        with self._settle_lock:
+            if self._asking is not asking:
+                return
             self._asking = ASK_ONCE_MORE
-            self._note("remote session: the remote did not answer, so every later request of this session is "
-                       "asked once more at once")
+        self._note("remote session: the remote did not answer, so every later request of this session is "
+                   "asked once more at once")
 
     def _call(self, method: str, body: dict, timeout: float = CALL_TIMEOUT, *, repeatable: bool = False,
               asking: Optional[Asking] = None) -> dict:
@@ -558,6 +628,31 @@ class RemoteSession:
                 return False
             raise
         return True
+
+    def encoded(self, root: RemoteRoot, names: Sequence[str]) -> Tuple[str, ...]:
+        """``names`` as the encrypted remote of ``root`` writes them on the remote beneath, in
+        their order; a RemoteError where ``root``'s remote does not encrypt."""
+        answer = self._call("backend/command", {"command": "encode", "fs": root.fs, "arg": list(names)},
+                            repeatable=True)
+        return tuple(str(name) for name in answer.get("result") or ())
+
+    # --- the configuration -------------------------------------------------------
+
+    def remote_names(self) -> Tuple[str, ...]:
+        """The names of the remotes the configuration holds now; ``remotes`` holds those it
+        held as the session opened."""
+        return tuple(str(name) for name in self._call("config/listremotes", {}, repeatable=True).get("remotes") or ())
+
+    def make_remote(self, name: str, kind: str, parameters: Mapping[str, str]) -> None:
+        """Add the remote ``name`` of rclone's kind ``kind`` to the configuration, its
+        passwords among ``parameters`` given plain: the engine obscures them and writes the
+        file, locked again where it was, and asks nothing. Never asked again, since the first
+        asking may have written it already; RemoteError when the engine did not make it."""
+        answer = self._call("config/create", {"name": name, "type": kind, "parameters": dict(parameters),
+                                              "opt": {"obscure": True, "nonInteractive": True}})
+        if answer.get("Error") or answer.get("State"):
+            raise RemoteError(f"the engine did not make the remote {name}: "
+                              f"{answer.get('Error') or 'it asked for a setting it was not given'}")
 
     def space(self, root: RemoteRoot, *, asking: Optional[Asking] = None) -> Optional[Space]:
         """The space the service reports for the folder, or None when it reports none.
@@ -609,32 +704,63 @@ class RemoteSession:
             raise
         return tuple(_entry(item) for item in listed.get("list") or ())
 
-    def list_tree(self, root: RemoteRoot, relative: str = "", *, hashes: bool = False, kinds: Sequence[str] = (),
-                  progress: Optional[ListingProgress] = None) -> Optional[Tuple[RemoteEntry, ...]]:
-        """Every entry below the folder at ``relative``, folder by folder: ``progress`` is
-        told after each folder, as a local listing tells it, so a pause holds the listing
-        and a cancel ends it between two folders. None when the folder is not there.
+    def walk(self, root: RemoteRoot, relative: str = "", *, visit: Visit, failed: Optional[Failed] = None,
+             hashes: bool = False, kinds: Sequence[str] = (), progress: Optional[ListingProgress] = None) -> None:
+        """List the folder at ``relative`` and, folder by folder, those ``visit`` returns.
+        ``visit`` is given each folder listed with its entries, in the calling thread, as its
+        listing ends; ``failed`` each folder whose listing failed, the failure raised where it
+        is not given. ``hashes`` and ``kinds``: as ``list_folder``.
 
         One listing request a folder, measured against a recursive listing's one for the
-        whole tree on a service that offers it: what a pause and a cancel cost."""
-        stack, found, seen = [relative], [], 0
-        while stack:
-            if progress is not None:
-                progress(seen)
-            folder = stack.pop()
-            entries = self.list_folder(root, folder, hashes=hashes, kinds=kinds)
-            if entries is None:
-                if folder == relative:
-                    return None
-                continue                 # gone since its parent was listed
-            seen += len(entries)
-            for entry in entries:
-                found.append(entry)
-                if entry.is_dir:
-                    stack.append(entry.path)
+        whole tree on a service that offers it: what a pause and a cancel cost. Up to
+        ``PARALLEL_REQUESTS`` folders are asked for at once, each request waiting mostly on the
+        service's latency. ``progress`` is told the entries seen so far before each folder is
+        asked for, as a local listing tells it, so a pause holds the walk — the folders asked
+        for meanwhile finish — and a cancel, or anything ``visit`` or ``failed`` raises, ends
+        it once those have."""
+        waiting: List[str] = [relative]
+        running: Dict[Future, str] = {}
+        seen = 0
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS, thread_name_prefix="remote-listing") as pool:
+            while waiting or running:
+                while waiting and len(running) < PARALLEL_REQUESTS:
+                    if progress is not None:
+                        progress(seen)
+                    folder = waiting.pop()
+                    running[pool.submit(self.list_folder, root, folder, hashes=hashes, kinds=kinds)] = folder
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    folder = running.pop(future)
+                    try:
+                        entries = future.result()
+                    except RemoteError as exc:
+                        if failed is None:
+                            raise
+                        failed(folder, exc)
+                        continue
+                    seen += len(entries or ())
+                    waiting.extend(visit(folder, entries))
         if progress is not None:
             progress(seen)
-        return tuple(found)
+
+    def list_tree(self, root: RemoteRoot, relative: str = "", *, hashes: bool = False, kinds: Sequence[str] = (),
+                  progress: Optional[ListingProgress] = None) -> Optional[Tuple[RemoteEntry, ...]]:
+        """Every entry below the folder at ``relative``, walked as ``walk`` does; None when
+        the folder is not there. A folder below it gone since its parent was listed is passed
+        over."""
+        found: List[RemoteEntry] = []
+        present = [True]
+
+        def visit(folder: str, entries: Optional[Tuple[RemoteEntry, ...]]) -> List[str]:
+            if entries is None:
+                if folder == relative:
+                    present[0] = False
+                return []
+            found.extend(entries)
+            return [entry.path for entry in entries if entry.is_dir]
+
+        self.walk(root, relative, visit=visit, hashes=hashes, kinds=kinds, progress=progress)
+        return tuple(found) if present[0] else None
 
     def read(self, root: RemoteRoot, relative: str, limit: Optional[int] = None) -> Optional[bytes]:
         """The file's content, its first ``limit`` bytes when given; None when it is not there."""
@@ -709,7 +835,10 @@ class RemoteSession:
     # --- writing -----------------------------------------------------------------
 
     def write(self, root: RemoteRoot, relative: str, data: bytes) -> None:
-        """Write a small file whole, replacing one there under its name; its folder is made."""
+        """Write a small file whole, replacing one there under its name; its folder is made.
+        A refusal saying only that the service kept the file's earlier versions comes after
+        the upload is complete (``NO_SERVICE_VERSIONS``): the file is written, and the kept
+        versions are counted (``versions_kept``)."""
         folder, _, name = remote_path(relative).rpartition("/")
         boundary = uuid.uuid4().hex
         quoted = name.replace("\\", "\\\\").replace('"', '\\"')
@@ -725,7 +854,11 @@ class RemoteSession:
                         as response:
                     response.read()
             except urllib.error.HTTPError as exc:
-                raise RemoteError(f"{relative}: {self._refusal(exc)}") from None
+                refusal = self._refusal(exc)
+                kept = versions_kept_reason(refusal)
+                if kept is None:
+                    raise RemoteError(f"{relative}: {refusal}") from None
+                self._kept(kept)
             except UNANSWERED as exc:
                 raise RemoteUnanswered(f"{relative}: the sync engine did not answer: {exc}") from None
 

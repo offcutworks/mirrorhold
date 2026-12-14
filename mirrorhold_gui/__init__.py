@@ -46,8 +46,8 @@ Structure
     groups_model.py    What a selection of groups, jobs and destinations allows, moving
                        a group or a job up or down, the questions before several jobs
                        run or are removed, before several destinations are verified and
-                       before a group is deleted, group names, the groups remembered
-                       closed.
+                       before a group is deleted, group names, the groups and the jobs
+                       remembered closed.
     groups_view.py     The New group and Rename group windows.
     main_view.py       The main window: toolbar, job list and its right-click menu
                        (Continue verification and Replace backup copies included),
@@ -62,10 +62,15 @@ Structure
                        core's checks; the question a save asks before old versions are
                        deleted; a typed folder read as the command line reads one.
     editor_view.py     The New job / Edit job window, and the one adding a destination.
+    encrypt_model.py   An encrypted remote made as a destination is added: Encrypt it's
+                       offer, the window's fields checked, the engine's checks, the lock
+                       and the remote made off the window's thread, the lock's settings
+                       saved by the window's thread, the core's refusals in its words.
+    encrypt_view.py    Encrypt backups on <remote>, and the recovery details shown once.
     remote_model.py    Reaching the user's remotes off the window's thread: one piece of
                        work at a time, one session for one window's length, the core's
                        refusals in the window's terms, a remote's folders walked up and
-                       down.
+                       down, whether a remote encrypts.
     remote_view.py     Choosing a remote's folder, and where a remote's folder is, which
                        every button opening a destination's folder shows in its place.
     preview_model.py   PreviewWorker (a preview on its own thread, cancellable) and
@@ -300,9 +305,10 @@ Caveats
   its group or among the jobs in no group, one place at a time from the same menu or with
   Alt+Up and Alt+Down. The order is the job file's, read alike by every surface; each
   move is saved at once, with no previous copy kept and the scheduled tasks left alone.
-  Which groups are closed, and the main window's place — size, position, maximised,
-  divider — are the window's remembered state, saved as the window closes when it can be
-  (never over a file changed elsewhere), and a save of that state alone keeps no previous
+  Which groups and which jobs are closed, and the main window's place — size, position,
+  maximised, divider — are the window's remembered state, saved each time a group or a job
+  is opened or closed and as the window closes, when it can be (never over a file changed
+  elsewhere), and a save of that state alone keeps no previous
   copy of the job file. A remembered place is fitted to the monitors attached when the window opens;
   one it cannot use is passed over silently.
 - A window keeps on its face the words a choice needs; what explains a choice is the

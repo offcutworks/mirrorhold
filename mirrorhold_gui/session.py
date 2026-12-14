@@ -18,8 +18,9 @@ destination's verification found to differ, each destination named by its marker
 Scheduled tasks are never registered here either: after every save the session asks the
 core's automation (``apply_automation``) to bring them into line with the saved jobs,
 and keeps its outcome for the window to report — except a save of the window's
-remembered state alone (``save_view_state``) or of a new order of the jobs and groups
-(``save_order``), each of which leaves the jobs as they were.
+remembered state alone (``save_view_state``), of a new order of the jobs and groups
+(``save_order``) or of how the rclone configuration is opened (``save_remotes``), each of
+which leaves the jobs as they were.
 Installing and uninstalling — in a portable release, setting it up and removing that — are
 the core's installer, called with the session's store.
 """
@@ -37,6 +38,7 @@ from mirrorhold.endpoints.cloud import SyncRoot, sync_roots_on_this_computer
 from mirrorhold.endpoints.volumes import VolumeScan, VolumeSource, default_volume_source
 from mirrorhold.installation.installer import (InstallationState, InstallResult, UninstallResult, install,
                                                installation_state, uninstall)
+from mirrorhold.jobs.model import RemoteSettings
 from mirrorhold.jobs.store import ConfigStore, LoadResult, LoadStatus, StoreBusy, StoreContents
 from mirrorhold.jobs.store import StoreConflict as CoreConflict
 from mirrorhold.locations import PROJECT_ROOT, RuntimeLayout, default_store_path, runtime_layout
@@ -45,6 +47,9 @@ from mirrorhold.run.launch import Launch, start_repair, start_run, start_verific
 
 Opener = Callable[[Path], None]
 Starter = Callable[..., Launch]
+
+CHANGED_SINCE = "the job file changed since this window read it"
+WRONG_VERSION = "the job file belongs to a newer version of MirrorHold and is not changed"
 
 
 class StoreConflict(Exception):
@@ -136,13 +141,28 @@ class GuiSession:
         preferences = replace(self.contents.preferences, gui_state=dict(gui_state))
         self._write(replace(self.contents, preferences=preferences))
 
+    def save_refusal(self) -> str:
+        """Why a save would be refused now, '' where it would not: a file another program
+        keeps is not told from here, its save waiting for it."""
+        if not self.writable:
+            return WRONG_VERSION
+        if self.changed_outside():
+            return CHANGED_SINCE
+        return ""
+
+    def save_remotes(self, settings: RemoteSettings) -> None:
+        """Save how the rclone configuration is opened and nothing else, refused as ``save``
+        is. The jobs are as they were, so the scheduled tasks are left alone."""
+        preferences = replace(self.contents.preferences, remotes=settings)
+        self._write(replace(self.contents, preferences=preferences))
+
     def _write(self, contents: StoreContents) -> None:
         if not self.writable:
-            raise StoreConflict("the job file belongs to a newer version of MirrorHold and is not changed")
+            raise StoreConflict(WRONG_VERSION)
         try:
             self._fingerprint = self.store.save(contents, expected=self._fingerprint)
         except CoreConflict:
-            raise StoreConflict("the job file changed since this window read it") from None
+            raise StoreConflict(CHANGED_SINCE) from None
         self.contents = contents
 
     # --- installation ------------------------------------------------------------------

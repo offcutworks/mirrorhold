@@ -9,14 +9,24 @@ configuration is unlocked once however many folders are browsed.
 
 The core's refusals name the command line's commands; ``window_reason`` says the same in
 terms of the window.
+
+The engines the job editor's windows start on the configuration — ``ask_setup``'s look,
+``RemoteAccess``'s session and the encrypt window's opening check — are counted while they
+live (``engine_in_use``, ``engines_in_use``): one that read the configuration holds it as it
+read it, and writes all of it back whenever it writes, so the encrypt window locks or writes
+the configuration only once none is left (``encrypt_model``). The preferences' check and a
+preview start theirs uncounted.
 """
 from __future__ import annotations
 
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Generic, Optional, Sequence, Tuple, TypeVar
+from typing import Callable, Generic, Iterator, Optional, Sequence, Tuple, TypeVar
 
 from mirrorhold.endpoints.endpoint import RemoteEndpoint
+from mirrorhold.engine.rclone import RemoteRoot
 from mirrorhold.engine.remote import RemoteError, RemoteSession
 from mirrorhold.jobs.model import Preferences
 from mirrorhold.remotes.facts import RemoteSetup, SetupState
@@ -32,6 +42,38 @@ NOT_THERE_YET = "This folder does not exist yet."
 NO_FOLDERS = "No folders here."
 
 T = TypeVar("T")
+
+_in_use = 0
+_in_use_lock = threading.Lock()
+
+
+def _count(step: int) -> None:
+    global _in_use
+    with _in_use_lock:
+        _in_use += step
+
+
+@contextmanager
+def engine_in_use() -> Iterator[None]:
+    """Count an engine started on the configuration for as long as it may live."""
+    _count(1)
+    try:
+        yield
+    finally:
+        _count(-1)
+
+
+def engines_in_use() -> int:
+    """How many counted engines are still alive."""
+    with _in_use_lock:
+        return _in_use
+
+
+def until_no_engine(poll: float = 0.1) -> None:
+    """Wait, off the window's thread, until no counted engine is alive; each ends by itself,
+    its requests bounded by the engine's own patience."""
+    while engines_in_use():
+        time.sleep(poll)
 
 
 class Background(Generic[T]):
@@ -73,15 +115,17 @@ def ask_setup(preferences: Preferences, store_path: Path, endpoints: Sequence[Re
     """What the engine says of ``endpoints``, for the editor's checks; a failure of the
     asking itself reads as a configuration that cannot be used, with why."""
     try:
-        return gather(preferences, store_path, endpoints)
+        with engine_in_use():
+            return gather(preferences, store_path, endpoints)
     except (OSError, RemoteError) as exc:
         return RemoteSetup(SetupState.UNUSABLE, str(exc))
 
 
 class RemoteAccess:
     """One session on the user's configuration for one window's length, opened by ``open``
-    and ended by ``close``, both off the window's thread. A window closed while it opens
-    ends the session as soon as it is open."""
+    and ended by ``close``, both off the window's thread, and counted from its opening until
+    its engine has ended (``engines_in_use``). A window closed while it opens ends the
+    session as soon as it is open."""
 
     def __init__(self, preferences: Preferences, store_path: Path,
                  opener: Callable[[Preferences, Path], RemoteSession] = open_session):
@@ -98,23 +142,39 @@ class RemoteAccess:
             if self._closed:
                 raise RemoteSetupError(SetupState.UNUSABLE, "the window was closed")
             if self._session is None:
-                self._session = self._opener(self._preferences, self._store_path)
+                _count(1)
+                try:
+                    self._session = self._opener(self._preferences, self._store_path)
+                except BaseException:
+                    _count(-1)
+                    raise
             return self._session.remotes
 
     def folders(self, endpoint: RemoteEndpoint) -> Optional[Tuple[str, ...]]:
         """The folders inside a remote's folder; None when it is not there."""
+        return folders(self._open_session(), endpoint)
+
+    def encrypts(self, remote: str) -> bool:
+        """Whether ``remote`` encrypts what it holds; a RemoteError when the engine cannot
+        tell, as when the service beneath cannot be reached."""
+        return self._open_session().features(RemoteRoot(remote, "")).encrypted
+
+    def _open_session(self) -> RemoteSession:
         with self._lock:
             session = self._session
         if session is None:
             raise RemoteSetupError(SetupState.UNUSABLE, "the configuration is not open")
-        return folders(session, endpoint)
+        return session
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             session, self._session = self._session, None
         if session is not None:
-            session.close()
+            try:
+                session.close()
+            finally:
+                _count(-1)
 
 
 def child_folder(folder: str, name: str) -> str:

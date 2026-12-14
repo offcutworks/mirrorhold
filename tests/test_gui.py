@@ -65,7 +65,8 @@ from mirrorhold.locations import runtime_layout
 from mirrorhold.notifications.message import notice_for
 from mirrorhold.planning.listing import Occupancy
 from mirrorhold.records.diagnostics import ActivityLog
-from mirrorhold.records.record import (DONE_KEYS, FIRST_RUN_REASON, LEFT_KEYS, NEVER_BEGUN, PLANNED_KEYS, Outcome,
+from mirrorhold.records.record import (DONE_KEYS, DRIVE_WENT_AWAY, FIRST_RUN_REASON, LEFT_KEYS, NEVER_BEGUN, PLANNED_KEYS,
+                                       Outcome,
                                        ReadMode, RunRecord, SourceRead, VersionsCleaned, destination_state,
                                        read_records, write_record)
 from mirrorhold.records.admission import CONFIGURATION, Activity, WaitedFor, _shared_drive, run_claim
@@ -87,12 +88,13 @@ from mirrorhold_gui.about_model import (MISSING_LICENCE, about_content, about_ti
                                        notices_path)
 from mirrorhold_gui.shipped_model import ICON_FILE_NAME, NOTICES_FILE_NAME, icon_path, read_text
 from mirrorhold_gui.editor_model import (ASKING_REMOTE, LAST_DAY_CHOICE, NO_SNAPSHOT_NOTE, NOTE, REFUSED,
-                                          SNAPSHOT_NOTE, WARNING, JobDraft, check, cleanup_question, endpoint_line, path_problem,
-                                          snapshot_choice, typed_path)
+                                          SNAPSHOT_NOTE, SOURCE_CHANGED, WARNING, JobDraft, check, cleanup_question,
+                                          endpoint_line, path_problem, snapshot_choice, source_question, typed_path)
 from mirrorhold_gui.history_model import (JobHistory, empty_words, history_entries, history_file_name, history_rows,
                                           log_file_name, log_of, record_details, result_words, save_history,
                                           selection_entries, source_words, start_details, started_by)
-from mirrorhold_gui.groups_model import (Selection, collapsed_groups, delete_group_question, group_name_problem,
+from mirrorhold_gui.groups_model import (Selection, closed_in_list, collapsed_groups, collapsed_jobs,
+                                         delete_group_question, group_name_problem, with_collapsed_jobs,
                                          not_verified_why, remove_jobs_question, reordered, run_several,
                                          keyboard_menu, switched, switching_on, verify_several, with_collapsed)
 from mirrorhold_gui.jobs_model import (RemotePlace, Switch, Tone, arrange, build_rows, first_backup_question,
@@ -353,7 +355,7 @@ class EditorTest(TempDirTest):
     def test_editing_keeps_marker_identities_and_the_settings_it_does_not_show(self):
         base = replace(every_destination(check(self.draft(), self.volumes, (), ()).job, False),
                        triggers=Triggers(True, "daily 21:00"), version_cleanup=VersionCleanup(30))
-        draft = JobDraft.from_job(base, source_editable=False)
+        draft = JobDraft.from_job(base, has_run=True)
         draft.name = "Work renamed"
         draft.add_destination(str(self.vol_d / "Second"), self.volumes)
         draft.move_destination(1, -1)
@@ -363,13 +365,13 @@ class EditorTest(TempDirTest):
         self.assertNotIn(job.destinations[0].marker_id, [d.marker_id for d in base.destinations])
         self.assertEqual(([d.switched_on for d in job.destinations], job.triggers, job.version_cleanup),
                          ([True, False], Triggers(True, "daily 21:00"), VersionCleanup(30)))
-        with self.assertRaises(EndpointError):
-            draft.set_source(str(self.vol_s), self.volumes)
+        draft.set_source(str(self.vol_s), self.volumes)
+        self.assertEqual(draft.source, endpoint(self.s), "a job that has run takes a new source")
 
     def test_editing_keeps_each_destinations_switch_and_a_destination_added_is_on(self):
         made = check(self.draft(), self.volumes, (), ()).job
         base = replace(made, destinations=(replace(made.destinations[0], switched_on=False),))
-        draft = JobDraft.from_job(base, source_editable=False)
+        draft = JobDraft.from_job(base, has_run=True)
         draft.add_destination(str(self.vol_d / "Second"), self.volumes)
         job = check(draft, self.volumes, (), ()).job
         self.assertEqual([(d.marker_id == base.destinations[0].marker_id, d.switched_on) for d in job.destinations],
@@ -410,9 +412,9 @@ class EditorTest(TempDirTest):
                          "\\\\nas\\share: a network path is not an endpoint; choose a folder on a local drive.")
         draft.clear_source()
         self.assertEqual({c.code for c in check(draft, self.volumes, (), ()).checks}, {"input-source"})
-        kept = JobDraft.from_job(check(self.draft(), self.volumes, (), ()).job, source_editable=False)
-        kept.clear_source()
-        self.assertIsNotNone(kept.source, "a job that has run keeps its source")
+        ran = JobDraft.from_job(check(self.draft(), self.volumes, (), ()).job, has_run=True)
+        ran.clear_source()
+        self.assertIsNone(ran.source, "a job that has run is left with no source, as any job")
 
     def test_a_destination_not_made_yet_is_taken(self):
         draft = self.draft()
@@ -430,16 +432,71 @@ class EditorTest(TempDirTest):
         draft.read_from_snapshot = False
         job = check(draft, self.volumes, (), ()).job
         self.assertFalse(job.source.read_from_snapshot)
-        edited = JobDraft.from_job(job, source_editable=False)
+        edited = JobDraft.from_job(job, has_run=True)
         self.assertFalse(edited.read_from_snapshot)
         edited.read_from_snapshot = True
         self.assertTrue(check(edited, self.volumes, (), ()).job.source.read_from_snapshot)
         on_fat = JobDraft(name="Card")
         on_fat.set_source(str(self.vol_d), self.volumes)
         self.assertEqual(snapshot_choice(on_fat, self.volumes), (False, NO_SNAPSHOT_NOTE))
-        absent = JobDraft.from_job(job, source_editable=False)
+        absent = JobDraft.from_job(job, has_run=True)
         self.assertEqual(snapshot_choice(absent, ()), (True, SNAPSHOT_NOTE))
         self.assertEqual(snapshot_choice(JobDraft(), self.volumes), (True, SNAPSHOT_NOTE))
+
+    def ran(self, **changes):
+        """A job made from the draft, and the editor's draft of it once a run has written to its destination."""
+        (self.vol_s / "Moved").mkdir()
+        job = replace(check(self.draft(), self.volumes, (), ()).job, **changes)
+        return job, JobDraft.from_job(job, has_run=True)
+
+    def test_a_job_that_has_run_takes_a_new_source_warned_of_and_asked_about(self):
+        base, draft = self.ran()
+        draft.set_source(str(self.vol_s / "Moved"), self.volumes)
+        result = check(draft, self.volumes, (), ())
+        self.assertTrue(result.can_save, result.checks)
+        self.assertEqual((result.job.job_id, result.job.source.endpoint.path), (base.job_id, "Moved"))
+        self.assertEqual([d.marker_id for d in result.job.destinations], [d.marker_id for d in base.destinations])
+        codes = [c.code for c in result.checks]
+        self.assertLess(codes.index(SOURCE_CHANGED), codes.index("fat32-timestamps"), "ahead of the other warnings")
+        warned = [c for c in result.checks if c.code == SOURCE_CHANGED]
+        self.assertEqual([c.level for c in warned], [WARNING])
+        self.assertIn("versions", warned[0].text)
+        asked = source_question(result.job, base, True, self.volumes)
+        self.assertIn(str(self.vol_s / "Work"), asked)
+        self.assertIn(str(self.vol_s / "Moved"), asked)
+        self.assertIn("moves into versions", asked)
+        self.assertNotIn("deleted permanently", asked)
+        self.assertNotIn("by itself", asked)
+
+    def test_the_same_source_or_a_job_that_has_not_run_is_not_warned_of(self):
+        base, same = self.ran()
+        same.set_source(str(self.vol_s / "work"), self.volumes)
+        result = check(same, self.volumes, (), ())
+        self.assertNotIn(SOURCE_CHANGED, [c.code for c in result.checks], "the same folder typed in another case")
+        self.assertIsNone(source_question(result.job, base, True, self.volumes))
+        unrun = JobDraft.from_job(base, has_run=False)
+        unrun.set_source(str(self.vol_s / "Moved"), self.volumes)
+        result = check(unrun, self.volumes, (), ())
+        self.assertNotIn(SOURCE_CHANGED, [c.code for c in result.checks])
+        self.assertIsNone(source_question(result.job, base, False, self.volumes))
+        self.assertIsNone(source_question(result.job, None, True, self.volumes), "a new job")
+        elsewhere = JobDraft.from_job(base, has_run=True)
+        elsewhere.remove_destination(0)
+        elsewhere.add_destination(str(self.vol_d / "Fresh"), self.volumes)
+        elsewhere.set_source(str(self.vol_s / "Moved"), self.volumes)
+        result = check(elsewhere, self.volumes, (), ())
+        self.assertNotIn(SOURCE_CHANGED, [c.code for c in result.checks], "no destination it ran to is kept")
+        self.assertIsNone(source_question(result.job, base, True, self.volumes))
+
+    def test_the_question_names_deleting_old_versions_and_a_run_that_starts_by_itself(self):
+        base, draft = self.ran(version_cleanup=VersionCleanup(30), triggers=Triggers(True, None))
+        draft.set_source(str(self.vol_s / "Moved"), self.volumes)
+        job = check(draft, self.volumes, (), ()).job
+        asked = source_question(job, base, True, self.volumes)
+        self.assertIn("deleted permanently once it is older than 30 days", asked)
+        self.assertIn("may start by itself", asked)
+        self.assertNotIn("by itself", source_question(every_destination(job, False), base, True, self.volumes),
+                         "with every destination switched off nothing runs by itself")
 
 
 class PreviewCase(TempDirTest):
@@ -1180,6 +1237,15 @@ class HistoryModelTest(unittest.TestCase):
         self.assertEqual(result_words(record(self.job, 1, Outcome.HELD, reasons=("lost-signatures",))),
                          "Removals held")
 
+    def test_a_drive_that_went_away_reads_as_such_never_as_a_failure(self):
+        absent = record(self.job, 1, Outcome.ABSENT, reasons=(DRIVE_WENT_AWAY,))
+        interrupted = record(self.job, 1, Outcome.INTERRUPTED, reasons=(DRIVE_WENT_AWAY,))
+        self.assertEqual((result_words(absent), result_words(interrupted)), ("Drive went away", "Interrupted"))
+        self.assertEqual(record_details(absent, None).summary,
+                         "A drive went away before the backup was written to; it waits.")
+        self.assertTrue(record_details(interrupted, None).summary.startswith("Interrupted"))
+        self.assertEqual(reason_words(DRIVE_WENT_AWAY), "a drive went away during the run")
+
 
 class TransferModelTest(unittest.TestCase):
     def setUp(self):
@@ -1361,7 +1427,7 @@ class WhenToRunTest(TempDirTest):
         self.assertTrue(draft.automatic_chosen)
         job = check(draft, self.volumes, (), ()).job
         self.assertEqual((job.triggers, job.switched_on), (Triggers(True, "weekly mon,thu 07:30"), (1,)))
-        again = JobDraft.from_job(every_destination(job, False), source_editable=True)
+        again = JobDraft.from_job(every_destination(job, False), has_run=False)
         self.assertEqual((again.on_arrival, again.scheduled, again.days_kind, again.schedule_time_text,
                           again.schedule_days, [d.switched_on for d in again.destinations]),
                          (True, True, WEEKLY, "07:30", {0, 3}, [False]))
@@ -1372,11 +1438,11 @@ class WhenToRunTest(TempDirTest):
 
     def test_a_job_without_automatic_runs_keeps_its_switches_off_and_on(self):
         off = every_destination(check(self.draft(), self.volumes, (), ()).job, False)
-        job = check(JobDraft.from_job(off, source_editable=True), self.volumes, (), ()).job
+        job = check(JobDraft.from_job(off, has_run=False), self.volumes, (), ()).job
         self.assertEqual((job.triggers, job.switched_on), (Triggers(False, None), ()))
-        again = JobDraft.from_job(job, source_editable=True)
+        again = JobDraft.from_job(job, has_run=False)
         self.assertEqual([d.switched_on for d in again.destinations], [False])
-        on = JobDraft.from_job(every_destination(job, True), source_editable=True)
+        on = JobDraft.from_job(every_destination(job, True), has_run=False)
         self.assertEqual(check(on, self.volumes, (), ()).job.switched_on, (1,))
 
     def test_a_schedule_needs_a_time_and_a_day(self):
@@ -1429,18 +1495,18 @@ class ScheduleFormsEditorTest(TempDirTest):
         for choices, text in cases:
             job = self.saved(self.scheduled(**choices))
             self.assertEqual(job.triggers.schedule, text)
-            again = JobDraft.from_job(job, source_editable=True)
+            again = JobDraft.from_job(job, has_run=False)
             self.assertEqual(self.saved(again).triggers.schedule, text)
 
     def test_a_job_shows_its_schedule_in_the_controls(self):
         job = self.saved(self.scheduled())
         shown = JobDraft.from_job(replace(job, triggers=Triggers(False, "monthly last every 2h 22:00-06:00")),
-                                  source_editable=True)
+                                  has_run=False)
         self.assertEqual((shown.scheduled, shown.days_kind, shown.month_day_text, shown.repeating, shown.every_text,
                           shown.window_on, shown.window_start_text, shown.window_end_text),
                          (True, MONTHLY, LAST_DAY_CHOICE, True, "2", True, "22:00", "06:00"))
         listed = JobDraft.from_job(replace(job, triggers=Triggers(False, "weekly sat 08:00,20:00")),
-                                   source_editable=True)
+                                   has_run=False)
         self.assertEqual((listed.days_kind, listed.schedule_days, listed.repeating, listed.schedule_time_text),
                          (WEEKLY, {5}, False, "08:00, 20:00"))
 
@@ -1939,7 +2005,7 @@ class VersionsEditorTest(TempDirTest):
         self.assertEqual((problems, job.version_cleanup.keep_days, job.verification_reminder_days), ([], 30, 45))
         self.assertEqual(cleanup_question(job, None), "From the next run on, version batches older than 30 days are "
                                                       "deleted permanently from this job's destinations.")
-        edited = JobDraft.from_job(job, source_editable=False)
+        edited = JobDraft.from_job(job, has_run=True)
         self.assertEqual((edited.cleanup, edited.keep_days_text, edited.reminder_days_text), (True, "30", "45"))
         edited.keep_days_text = "60"
         longer, _ = edited.build()
@@ -2013,6 +2079,11 @@ class LargeLibraryWordsTest(PreviewCase):
         checking = self.panel(phase="checking changed files", examined=7, to_examine=9)
         self.assertEqual(checking.phase, "checking changed files can be read   7 of 9")
         self.assertTrue(checking.can_pause and checking.can_cancel)
+        renaming = self.panel(phase="renaming", examined=640, to_examine=21407)
+        self.assertEqual(renaming.phase, "renaming   640 of 21,407 files")
+        moving = self.panel(phase="moving into versions", examined=12, to_examine=5216)
+        self.assertEqual(moving.phase, "moving into versions   12 of 5,216 files")
+        self.assertEqual(self.panel(phase="renaming").phase, "renaming", "a status written without the counts")
 
     def test_a_graceful_cancel_with_nothing_in_flight_is_stopping(self):
         self.assertEqual(self.panel(cancelling="graceful").counts, "No file is being copied; stopping")
@@ -2219,6 +2290,24 @@ class GroupsModelTest(unittest.TestCase):
         self.assertEqual(collapsed_groups(state), {"a", "b"})
         self.assertEqual(with_collapsed(state, ()), {"geometry": "1x1"})
         self.assertEqual(collapsed_groups({"collapsed_groups": "a"}), set())
+
+    def test_the_jobs_remembered_closed_beside_the_groups(self):
+        state = with_collapsed_jobs(with_collapsed({"geometry": "1x1"}, {"g"}), {"j2", "j1"})
+        self.assertEqual(state, {"geometry": "1x1", "collapsed_groups": ["g"], "collapsed_jobs": ["j1", "j2"]})
+        self.assertEqual((collapsed_groups(state), collapsed_jobs(state)), ({"g"}, {"j1", "j2"}))
+        self.assertEqual(with_collapsed_jobs(state, ()), {"geometry": "1x1", "collapsed_groups": ["g"]})
+        self.assertEqual(collapsed_jobs(with_collapsed({}, {"g"})), set(), "a group closed closes no job")
+        self.assertEqual(collapsed_jobs({"collapsed_jobs": "j1"}), set())
+        self.assertEqual(collapsed_jobs({"collapsed_jobs": ["j1", 3, None]}), {"j1"})
+
+    def test_what_is_closed_is_read_from_the_list_as_it_stands(self):
+        pictures, _empty, work = self.entries()
+        phone = next(row for row in pictures.jobs if row.name == "Phone")
+        closed = {pictures.iid, phone.iid, work.iid}
+        self.assertEqual(closed_in_list((pictures, _empty, work), lambda iid: iid not in closed),
+                         ({self.pictures.group_id}, {self.phone.job_id, self.work.job_id}),
+                         "a group closed closes none of its jobs, which keep their own state")
+        self.assertEqual(closed_in_list((pictures, _empty, work), lambda iid: True), (set(), set()))
 
     def test_a_job_with_every_destination_off_is_left_out_when_run_whole_and_runs_through_a_destination(self):
         self.contents = self.contents.with_job(self.switched(self.camera, False))
@@ -2623,9 +2712,9 @@ class ShareHoldEditorTest(PreviewCase):
         draft.share_on = False
         job = check(draft, volumes, (), ()).job
         self.assertIsNone(job.holds.share)
-        edited = JobDraft.from_job(job, source_editable=False)
+        edited = JobDraft.from_job(job, has_run=True)
         self.assertEqual((edited.share_on, edited.share_text), (False, "50"))
-        adjusted = JobDraft.from_job(replace(job, holds=HoldThresholds(share=30)), source_editable=False)
+        adjusted = JobDraft.from_job(replace(job, holds=HoldThresholds(share=30)), has_run=True)
         self.assertEqual((adjusted.share_on, adjusted.share_text), (True, "30"))
 
     def test_a_share_outside_the_contract_cannot_be_saved_unless_switched_off(self):
@@ -4509,7 +4598,7 @@ class RemoteEditorTest(unittest.TestCase):
 
     def test_an_edited_job_keeps_its_remote_destination_and_its_marker(self):
         job, _problems = self.draft.build()
-        again, problems = JobDraft.from_job(job, source_editable=False).build()
+        again, problems = JobDraft.from_job(job, has_run=True).build()
         self.assertEqual(problems, [])
         self.assertEqual(again.destinations, job.destinations)
 

@@ -59,7 +59,8 @@ from ..jobs.exclusions import EntryFilter, is_cloud_placeholder, is_drive_root_a
 from ..storage.destination import MANAGEMENT_DIR
 
 ListingProgress = Callable[[int], None]
-"""Told the number of entries seen so far, after each folder."""
+"""Told the number of entries seen so far, after each folder of this computer — before each
+folder of a remote is asked for, several being asked for at once (``engine.remote``)."""
 
 _EXTENDED_PREFIXES = ("\\\\?\\", "\\\\.\\")
 

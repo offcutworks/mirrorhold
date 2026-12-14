@@ -114,9 +114,9 @@ from mirrorhold.maintenance.verification import (VerificationMode, VerificationR
 from mirrorhold.planning.listing import Occupancy
 from mirrorhold.records.admission import WaitedFor, line_words, starting
 from mirrorhold.records.diagnostics import ActivityLog
-from mirrorhold.records.record import (FIRST_RUN_REASON, HOLDS_CONTENT_REASON, LEFT_BY_USER, MARKER_MISMATCH,
-                                       NEVER_BEGUN, PROCESS_ENDED, SHARED_RECORD_LOST, Outcome, RunRecord,
-                                       destination_state, reached)
+from mirrorhold.records.record import (DRIVE_WENT_AWAY, FIRST_RUN_REASON, HOLDS_CONTENT_REASON, LEFT_BY_USER,
+                                       MARKER_MISMATCH, NEVER_BEGUN, PROCESS_ENDED, SHARED_RECORD_LOST, Outcome,
+                                       RunRecord, destination_state, reached)
 from mirrorhold.records.status import UNREADABLE, ObservedRun, Phase, is_repair, is_run, is_verification, place_of
 from mirrorhold.run.gate import Hold
 from mirrorhold.run.runner import NAMES_AMBIGUOUS, REMOTE_FAILED, SHARED_RECORD_UNREADABLE, SYSTEM_FOLDER_CODE
@@ -159,6 +159,7 @@ _REASON_WORDS = {
     PROCESS_ENDED: "its process ended",
     NEVER_BEGUN: "its process ended before it began",
     LEFT_BY_USER: "it was paused or stopping, so it is not continued by itself",
+    DRIVE_WENT_AWAY: "a drive went away during the run",
     "source-absent": "the source's drive is not attached",
     "destination-absent": "the drive is not attached",
     Hold.SHARE_OF_DESTINATION.value: "too large a share of the destination's files would move into versions",
@@ -963,8 +964,8 @@ def first_backup_question(job: JobRow) -> Optional[Question]:
 
 
 def job_has_run(records: Sequence[RunRecord]) -> bool:
-    """Whether a run of the job may have written to a destination: its source is then
-    fixed, because a new source would make the next run replace what is there."""
+    """Whether a run of the job may have written to a destination: a new source is then
+    warned of, because it makes the next run replace what is there."""
     for r in records:
         if not reached(r):
             continue

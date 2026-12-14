@@ -8,7 +8,8 @@ once it names a folder that exists, and is checked when the field is left or Ent
 pressed, and before a save, where a wrong path is said beneath the field, which keeps what
 was typed. A destination is added through a small window of its own
 (``DestinationWindow``), whose field takes a folder not made yet, or a remote the engine
-lists and a folder in it, typed or browsed. *Source* offers reading from a snapshot of the
+lists and a folder in it, typed or browsed — or a folder of an encrypted remote made then over
+the remote chosen (*Encrypt it*, ``encrypt_view``). *Source* offers reading from a snapshot of the
 drive, disabled for a drive that cannot be snapshotted, which a line under it then says.
 The engine is asked about a job's remote destinations as they are added or the job opens,
 on a thread: *Save* waits for its answer, and the checks then say what it found.
@@ -34,8 +35,9 @@ from __future__ import annotations
 import os
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from typing import Callable, Optional, Sequence
+from typing import Callable, Dict, Optional, Sequence
 
+from mirrorhold.endpoints.endpoint import RemoteEndpoint
 from mirrorhold.endpoints.resolution import EndpointError
 from mirrorhold.endpoints.volumes import VolumeInfo
 from mirrorhold.jobs.model import Job
@@ -46,10 +48,14 @@ from .common_view import (PAD, Hint, ScrollFrame, choose, em, grow_to_content, m
                           tone_style)
 from .editor_model import (CLEANUP_NOTE, EVERY_CHOICES, MONTH_DAY_CHOICES, NEW_FOLDER_NOTE, NOTE, REFUSED,
                            SCHEDULE_KINDS, SNAPSHOT_NOTE, SOURCE_PROMPT, WARNING, WEEKDAYS, CheckResult, JobDraft,
-                           check, cleanup_question, endpoint_line, path_problem, snapshot_choice, typed_path)
+                           check, cleanup_question, endpoint_line, path_problem, snapshot_choice, source_question,
+                           typed_path)
+from .encrypt_model import ENCRYPT_IT, ENCRYPT_NOTE, FOLDER_OF_NEW, offer
+from .encrypt_view import EncryptWindow
 from .jobs_model import Tone
 from .prefs_model import automation_words
-from .remote_model import ASKING_REMOTES, NAME_CONFIGURATION, Background, RemoteAccess, ask_setup, window_message
+from .remote_model import (ASKING_REMOTES, NAME_CONFIGURATION, Background, RemoteAccess, ask_setup, until_no_engine,
+                           window_message)
 from .remote_view import RemoteFolderWindow
 from .session import GuiSession, StoreConflict
 
@@ -62,16 +68,19 @@ _SCREEN_SHARE = 2 / 3      # the most of the screen's height the window opens at
 
 class EditorWindow:
     def __init__(self, parent: tk.Misc, session: GuiSession, volumes: Sequence[VolumeInfo], *,
-                 job: Optional[Job] = None, source_editable: bool = True,
+                 job: Optional[Job] = None, has_run: Callable[[], bool] = lambda: False,
                  on_saved: Callable[[Optional[Job]], None] = lambda job: None):
-        """``on_saved`` receives the saved job, or None when the save was refused because
-        the job file changed elsewhere (the caller then reloads)."""
+        """``has_run`` says whether a run of ``job`` may have written to a destination, as the
+        window last observed; it is asked again at the save, since a run may end while the
+        editor is open. ``on_saved`` receives the saved job, or None when the save was refused
+        because the job file changed elsewhere (the caller then reloads)."""
         self.parent = parent
         self.session = session
         self.volumes = tuple(volumes)
         self.sync_roots = session.sync_roots()       # read once per editor, not on every check
         self.on_saved = on_saved
-        self.draft = JobDraft.from_job(job, source_editable=source_editable) if job else JobDraft()
+        self.has_run = has_run
+        self.draft = JobDraft.from_job(job, has_run=has_run()) if job else JobDraft()
         self.result: Optional[CheckResult] = None
         self.remote_setup: Optional[RemoteSetup] = None
         self._remotes_asked: set = set()       # the remote folders the engine was asked about
@@ -170,8 +179,8 @@ class EditorWindow:
         self.source_text = tk.StringVar()
         self._source_shown = ""                 # the field's text when last shown or checked
         self._source_wrong = False              # whether that check found a wrong path
-        entry = ttk.Entry(box, textvariable=self.source_text,
-                          state="normal" if self.draft.source_editable else "readonly")
+        self._shown_source = None               # the source that text stood for
+        entry = ttk.Entry(box, textvariable=self.source_text)
         entry.grid(row=0, column=1, sticky="ew")
         entry.bind("<FocusOut>", lambda e: self.window.after_idle(self._left_source), add="+")
         entry.bind("<Return>", lambda e: self._take_source(again=True), add="+")
@@ -180,11 +189,6 @@ class EditorWindow:
         self.browse.grid(row=0, column=2, padx=(PAD, 0))
         self.source_detail = ttk.Label(box, text="")
         self.source_detail.grid(row=1, column=1, columnspan=2, sticky="w")
-        set_enabled(self.browse, self.draft.source_editable)
-        if not self.draft.source_editable:
-            fixed = ttk.Label(box, text="A job that has run keeps its source.")
-            fixed.grid(row=2, column=1, columnspan=2, sticky="w")
-            Hint(fixed, "To back up another folder, make a new job.")
         self.snapshot = tk.BooleanVar(value=self.draft.read_from_snapshot)
         self.snapshot_button = ttk.Checkbutton(box, variable=self.snapshot, command=self._changed,
                                                text="Read from a snapshot of the drive when possible")
@@ -561,10 +565,10 @@ class EditorWindow:
         right yet is no source, and says nothing until the field is left, Enter is pressed
         or the job saved (``_take_source``), which also shows a taken path as it is kept."""
         self._source_pending = None
-        if not self.window.winfo_exists() or not self.draft.source_editable:
+        if not self.window.winfo_exists():
             return
         text = self.source_text.get()
-        if text == self._source_shown:          # shown or checked already, the field's own refresh included
+        if self._back_to_shown():               # shown or checked already, the field's own refresh included
             return
         path, taken = typed_path(text), False
         if path and os.path.isdir(path):        # a file is said wrong only when the field is checked
@@ -585,10 +589,10 @@ class EditorWindow:
         not read again — the field of a drive not attached shows words, not a path —
         but a wrong path is, ``again``, on Enter or a save: its drive may since have been
         attached."""
-        if not self.window.winfo_exists() or not self.draft.source_editable:
+        if not self.window.winfo_exists():
             return
         text = self.source_text.get()
-        if text == self._source_shown and not (again and self._source_wrong):
+        if not (again and self._source_wrong) and self._back_to_shown():
             return
         path, problem = typed_path(text), None
         if not path:
@@ -603,11 +607,25 @@ class EditorWindow:
         self._refresh_destinations()
         self._validate()
 
+    def _back_to_shown(self) -> bool:
+        """Whether the field holds the text last shown or checked. The draft then takes back
+        the source that text stood for, which a quiet take of the text typed in between may
+        have replaced: the field would otherwise show one folder while the job keeps another."""
+        if self.source_text.get() != self._source_shown:
+            return False
+        if self.draft.source != self._shown_source:
+            self.draft.source = self._shown_source
+            self._refresh_source(keep_text=True)
+            self._refresh_destinations()
+            self._validate()
+        return True
+
     def _add_destination(self):
         def take(path: str) -> None:
             self._with_fresh_volumes(lambda v: self.draft.add_destination(path, v))
 
-        added = DestinationWindow(self.window, take, self.draft.add_remote_destination, self.session).added
+        added = DestinationWindow(self.window, take, self.draft.add_remote_destination, self.session,
+                                  unsaved=self.draft.remote_endpoints).added
         if self.window.winfo_exists():
             self.window.grab_set()              # the editor is modal again once the smaller window closes
         if added:
@@ -664,6 +682,7 @@ class EditorWindow:
             self.source_detail.configure(text=drive, style=tone_style(Tone.NORMAL))
         self._source_shown = self.source_text.get()
         self._source_wrong = problem is not None
+        self._shown_source = self.draft.source
 
     def _refresh_destinations(self, select: Optional[int] = None):
         self.dest_tree.delete(*self.dest_tree.get_children())
@@ -687,10 +706,16 @@ class EditorWindow:
         if self._pending is not None:
             self.window.after_cancel(self._pending)
         self._take_source(again=True)           # a path typed and not yet checked: clicking Save may leave no field
+        if self.draft.base is not None:
+            self.draft.has_run = self.draft.has_run or self.has_run()
         self._validate()
         if self.result is None or not self.result.can_save:
             return
         job = self.result.job
+        question = source_question(job, self.draft.base, self.draft.has_run, self.volumes)
+        if question and choose(self.window, "Change source", question,
+                               [("save", "Change source"), ("back", "Back")], default="back", cancel="back") != "save":
+            return
         question = cleanup_question(job, self.draft.base)
         if question and choose(self.window, "Delete old versions", question, [("save", "Save"), ("back", "Back")],
                                default="back", cancel="back") != "save":
@@ -724,15 +749,28 @@ class DestinationWindow:
     The configuration is opened when a remote is first chosen, on a thread, and stays open
     for browsing until the window closes. ``take(path)`` adds a folder and
     ``take_remote(remote, folder)`` a remote's, raising EndpointError for a wrong one;
-    ``added`` says whether one was."""
+    ``added`` says whether one was.
+
+    Under the remote, *Encrypt it* is offered once the engine has said whether the chosen
+    remote encrypts (``encrypt_model.offer``), asked once per remote on a thread. *Add...*
+    with it ticked opens ``encrypt_view.EncryptWindow`` and, once the encrypted remote is
+    made, adds the folder typed as a folder of it. Before that window locks or writes the
+    configuration, this window's session is ended and every other engine the editor's windows
+    started waited for (``remote_model.until_no_engine``); the session is opened again when
+    the user comes back. ``unsaved``: the job's remote destinations as the editor holds them."""
 
     def __init__(self, parent: tk.Misc, take: Callable[[str], None], take_remote: Callable[[str, str], None],
-                 session: GuiSession):
+                 session: GuiSession, *, unsaved: Sequence[RemoteEndpoint] = ()):
         self.take = take
         self.take_remote = take_remote
         self.session = session
+        self.unsaved = tuple(unsaved)
         self.added = False
         self.access: Optional[RemoteAccess] = None
+        self._answers: Dict[str, Background] = {}      # whether each remote chosen encrypts
+        self._offer = offer(asking=False, encrypts=True)
+        self._offered_for: Optional[str] = None        # the remote whose answer set the tick
+        self._ended = False                            # whether this window's session was ended
         w = self.window = tk.Toplevel(parent)
         w.title("Add destination")
         w.bind("<Destroy>", self._closed, add="+")
@@ -753,16 +791,25 @@ class DestinationWindow:
         self.remote = tk.StringVar()
         self.remote_box = ttk.Combobox(frame, textvariable=self.remote, state="disabled", width=14)
         self.remote_box.grid(row=1, column=1, sticky="w", padx=(0, PAD), pady=(PAD, 0))
-        self.remote_box.bind("<<ComboboxSelected>>", lambda e: self._typed())
+        self.remote_box.bind("<<ComboboxSelected>>", lambda e: self._kind_changed())
         self.remote_folder = tk.StringVar()
         self.folder_entry = ttk.Entry(frame, textvariable=self.remote_folder)
         self.folder_entry.grid(row=1, column=2, sticky="ew", pady=(PAD, 0))
         self.remote_browse = ttk.Button(frame, text="Browse...", command=self._browse_remote)
         self.remote_browse.grid(row=1, column=3, padx=(PAD, 0), pady=(PAD, 0))
+        encrypt_line = ttk.Frame(frame)
+        encrypt_line.grid(row=2, column=1, columnspan=3, sticky="w", pady=(PAD // 2, 0))
+        self.encrypt = tk.BooleanVar(value=False)
+        self.encrypt_button = ttk.Checkbutton(encrypt_line, text=ENCRYPT_IT, variable=self.encrypt,
+                                              command=self._typed)
+        self.encrypt_button.grid(row=0, column=0, sticky="w")
+        Hint(self.encrypt_button, ENCRYPT_NOTE)
+        self.encrypt_note = ttk.Label(encrypt_line, text="")
+        self.encrypt_note.grid(row=0, column=1, sticky="w", padx=(PAD, 0))
         self.line = ttk.Label(frame, text="", wraplength=em(w, 28), justify="left")
-        self.line.grid(row=2, column=1, columnspan=3, sticky="w", pady=(PAD // 2, 0))
+        self.line.grid(row=3, column=1, columnspan=3, sticky="w", pady=(PAD // 2, 0))
         buttons = ttk.Frame(frame)
-        buttons.grid(row=3, column=0, columnspan=4, sticky="e", pady=(em(w, 0.6), 0))
+        buttons.grid(row=4, column=0, columnspan=4, sticky="e", pady=(em(w, 0.6), 0))
         self.add_button = ttk.Button(buttons, text="Add", default="active", command=self._add)
         self.add_button.grid(row=0, column=0)
         ttk.Button(buttons, text="Cancel", command=w.destroy).grid(row=0, column=1, padx=(PAD, 0))
@@ -783,16 +830,63 @@ class DestinationWindow:
     def _on_a_remote(self) -> bool:
         return self.kind.get() == _ON_A_REMOTE
 
+    @property
+    def _encrypting(self) -> bool:
+        return self._on_a_remote and self._offer.shown and self._offer.enabled and self.encrypt.get()
+
+    @property
+    def _offer_pending(self) -> bool:
+        """Whether the engine is still asked if the chosen remote encrypts: nothing is added
+        before *Encrypt it* takes its default."""
+        return self._on_a_remote and self._offer.shown and not self._offer.enabled
+
     def _kind_changed(self) -> None:
         remote = self._on_a_remote
         set_enabled(self.path_entry, not remote)
         set_enabled(self.browse_button, not remote)
         set_enabled(self.folder_entry, remote)
-        set_enabled(self.remote_browse, remote and bool(self.remote.get()))
         self.remote_box.state(["!disabled", "readonly"] if remote and self.remote_box["values"] else ["disabled"])
-        self._typed()
+        self._show_offer()
         if remote:
             self._open_remotes()
+
+    def _show_offer(self) -> None:
+        """*Encrypt it* as the engine's answer about the chosen remote stands, asking it once
+        per remote; the tick takes its default as the answer arrives."""
+        remote = self.remote.get() if self._on_a_remote and self.remote_box["values"] else ""
+        if not remote or self.access is None:
+            self._offer = offer(asking=False, encrypts=True)
+            self.encrypt_note.configure(text="")
+        else:
+            asking = self._answers.get(remote)
+            if asking is None:
+                access = self.access
+                asking = self._answers[remote] = Background(lambda: access.encrypts(remote))
+                self._wait_answer(remote, asking)
+            done = asking.done                  # read once: the thread may finish between two reads
+            self._offer = offer(asking=not done, encrypts=asking.value, failure=asking.failure)
+            if self._offered_for != remote:
+                self.encrypt.set(self._offer.ticked)
+                if done:
+                    self._offered_for = remote
+            self.encrypt_note.configure(text=self._offer.note)
+        if self._offer.shown:
+            self.encrypt_button.grid()
+        else:
+            self.encrypt_button.grid_remove()
+        set_enabled(self.encrypt_button, self._offer.enabled)
+        self._typed()
+        if self.window.winfo_ismapped():
+            grow_to_content(self.window)
+
+    def _wait_answer(self, remote: str, asking: Background) -> None:
+        if not self.window.winfo_exists():
+            return
+        if not asking.done:
+            self.window.after(_POLL_MS, lambda: self._wait_answer(remote, asking))
+            return
+        if self._answers.get(remote) is asking and self.remote.get() == remote:
+            self._show_offer()
 
     def _open_remotes(self) -> None:
         """Have the engine open the configuration and list its remotes, once."""
@@ -818,7 +912,7 @@ class DestinationWindow:
             return
         names = opening.value or ()
         self.remote_box.configure(values=names)
-        if names:
+        if names and self.remote.get() not in names:         # opened again: the remote chosen is kept
             self.remote.set(names[0])
         self._kind_changed()
         if not names:
@@ -830,10 +924,15 @@ class DestinationWindow:
 
     def _typed(self) -> None:
         """A change of what is entered: the line back to what a folder not made yet becomes,
-        and *Add* enabled while there is something to add."""
-        self.line.configure(text=NEW_FOLDER_NOTE, style=tone_style(Tone.NORMAL))
+        and *Add* enabled while there is something to add and *Encrypt it* has its default —
+        *Add...* while encrypting, which opens a window, and a remote's *Browse...* only while
+        not: the encrypted remote's folders do not exist yet."""
+        encrypting = self._encrypting
+        self.line.configure(text=FOLDER_OF_NEW if encrypting else NEW_FOLDER_NOTE, style=tone_style(Tone.NORMAL))
         ready = bool(self.remote.get()) if self._on_a_remote else bool(typed_path(self.path.get()))
-        set_enabled(self.add_button, ready)
+        set_enabled(self.add_button, ready and not self._offer_pending)
+        self.add_button.configure(text="Add..." if encrypting else "Add")
+        set_enabled(self.remote_browse, self._on_a_remote and bool(self.remote.get()) and not encrypting)
 
     def _browse(self) -> None:
         path = choose_folder(self.window, "Choose a destination folder", self.path.get(), must_exist=False)
@@ -841,6 +940,8 @@ class DestinationWindow:
             self.path.set(path)
 
     def _browse_remote(self) -> None:
+        if self.access is None:
+            return
         chosen = RemoteFolderWindow(self.window, self.access, self.remote.get(),
                                     self.remote_folder.get().strip()).chosen
         if self.window.winfo_exists():
@@ -850,7 +951,10 @@ class DestinationWindow:
 
     def _add(self) -> None:
         path = typed_path(self.path.get())
-        if not (self.remote.get() if self._on_a_remote else path):
+        if not (self.remote.get() if self._on_a_remote else path) or self._offer_pending:
+            return
+        if self._encrypting:
+            self._encrypt()
             return
         try:
             if self._on_a_remote:
@@ -863,3 +967,37 @@ class DestinationWindow:
             return
         self.added = True
         self.window.destroy()
+
+    def _encrypt(self) -> None:
+        """Make the encrypted remote and add the folder typed as a folder of it; with none
+        made, the window is as it was, its session opened again where it was ended."""
+        folder = self.remote_folder.get().strip()
+        made = EncryptWindow(self.window, self.session, self.remote.get(), folder, unsaved=self.unsaved,
+                             quiet=self._quiet).made
+        if not self.window.winfo_exists():
+            return
+        self.window.grab_set()                  # this window is modal again once the smaller one closes
+        if made is not None:
+            try:
+                self.take_remote(made, folder)
+            except EndpointError as exc:        # the encrypt window checked the folder: kept all the same
+                self.line.configure(text=path_problem(exc), style=tone_style(Tone.PROBLEM))
+            else:
+                self.added = True
+                self.window.destroy()
+                return
+        if self._ended:
+            self._ended = False
+            self.access = None
+            self._answers = {r: a for r, a in self._answers.items() if a.done and not a.failure}
+            self._open_remotes()
+
+    def _quiet(self) -> None:
+        """Off this window's thread, before the configuration is locked or written: end this
+        window's session, and wait for every other engine the editor's windows started — one
+        that read the file before then would write it back as it read it."""
+        self._ended = True
+        access = self.access
+        if access is not None:
+            access.close()
+        until_no_engine()

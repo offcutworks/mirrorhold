@@ -19,6 +19,7 @@ surrogate alone, a link as a listing passes one over, which is what a repair lea
 """
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import sys
@@ -189,8 +190,12 @@ class DriveStorage(DestinationStorage):
     def make_folder(self, relative: str = "") -> None:
         self.path(relative).mkdir(parents=True, exist_ok=True)
 
-    def move(self, old: str, new: str, *, parents: bool = True) -> None:
+    def move(self, old: str, new: str, *, parents: bool = True, folder: Optional[bool] = None) -> None:
+        """One rename, a file and a folder alike, so ``folder`` changes nothing here. Nothing at
+        ``old`` makes no folder for ``new``."""
         target = self.path(new)
+        if parents and not os.path.lexists(self.path(old)):
+            raise FileNotFoundError(errno.ENOENT, "it is not there", str(self.path(old)))
         if parents:
             target.parent.mkdir(parents=True, exist_ok=True)
         os.rename(self.path(old), target)

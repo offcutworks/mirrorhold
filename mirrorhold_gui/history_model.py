@@ -40,8 +40,8 @@ from mirrorhold.jobs.validation import REMOTE_UNREACHABLE
 from mirrorhold.maintenance.repair import RepairRecord, unsettled
 from mirrorhold.maintenance.verification import VerificationRecord
 from mirrorhold.records.diagnostics import ActivityLog
-from mirrorhold.records.record import (ESCALATE_AFTER, FIRST_RUN_REASON, Outcome, ReadMode, RunRecord, SourceRead,
-                                       VersionsCleaned)
+from mirrorhold.records.record import (DRIVE_WENT_AWAY, ESCALATE_AFTER, FIRST_RUN_REASON, Outcome, ReadMode,
+                                       RunRecord, SourceRead, VersionsCleaned)
 from mirrorhold.run.runner import unreached_reason
 from mirrorhold.wording import agreeing, counted
 
@@ -82,6 +82,8 @@ def _unreached(record: RunRecord) -> bool:
 def result_words(record: RunRecord) -> str:
     if _unreached(record):
         return "Not reached"
+    if record.outcome is Outcome.ABSENT and DRIVE_WENT_AWAY in record.reasons:
+        return "Drive went away"
     if record.outcome is Outcome.HELD:
         return "Waiting for first-run confirmation" if FIRST_RUN_REASON in record.reasons else "Removals held"
     return {Outcome.COMPLETED: "Completed", Outcome.CANCELLED: "Cancelled", Outcome.INTERRUPTED: "Interrupted",
@@ -311,6 +313,8 @@ def _summary(record: RunRecord) -> str:
         text = "The first run of this destination waits for your confirmation; nothing was written."
     elif record.outcome is Outcome.HELD:
         text = f"New and changed files were copied; removals were held ({reasons})."
+    elif record.outcome is Outcome.ABSENT and DRIVE_WENT_AWAY in record.reasons:
+        text = "A drive went away before the backup was written to; it waits."
     elif record.outcome is Outcome.ABSENT:
         text = "Its drive was not attached; it waits."
     elif record.outcome is Outcome.INTERRUPTED:

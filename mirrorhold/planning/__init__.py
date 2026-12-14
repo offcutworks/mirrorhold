@@ -50,7 +50,9 @@ Caveats
 - Rename recognition reads no content: a destination-only and a source-only file of
   the same size and modification time are taken to be one file moved. A tie between
   several is broken by name only; what stays ambiguous is copied and moved into
-  versions instead, which is safe.
+  versions instead, which is safe. A destination-only folder whose every file is so
+  renamed to its same place below one source-only folder is taken for a folder moved
+  whole (``FolderRename``), its files' renames kept beside it.
 - Signatures are read only for changed files, through the engine's way of opening a
   file; a file that cannot be read is not judged.
 - A path a run cannot carry under its own name is left out of the plan, recorded with
